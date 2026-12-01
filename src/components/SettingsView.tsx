@@ -1,0 +1,255 @@
+import React, { useEffect, useState } from 'react';
+import {
+  CheckCircle2,
+  FolderOpen,
+  LogOut,
+  RefreshCw,
+  XCircle,
+} from 'lucide-react';
+import { formatBytes } from '../../shared/format';
+import type {
+  AppSettings,
+  AuthSession,
+  QualityProfile,
+  TranscoderHealth,
+  UpdateState,
+} from '../../shared/types';
+
+interface SettingsViewProps {
+  session: AuthSession;
+  settings: AppSettings;
+  updateState: UpdateState;
+  onSettingsChanged: (next: AppSettings) => void;
+  onLogout: () => Promise<void>;
+}
+
+export const SettingsView: React.FC<SettingsViewProps> = ({
+  session,
+  settings,
+  updateState,
+  onSettingsChanged,
+  onLogout,
+}) => {
+  const [health, setHealth] = useState<{
+    jellyfin: boolean;
+    seerr: boolean;
+    transcoder: TranscoderHealth;
+    mpv: { available: boolean; path: string | null };
+  } | null>(null);
+  const [checkingHealth, setCheckingHealth] = useState(false);
+
+  const checkHealth = async () => {
+    setCheckingHealth(true);
+    try {
+      const h = await window.watchTogether.settings.checkHealth();
+      setHealth(h);
+    } finally {
+      setCheckingHealth(false);
+    }
+  };
+
+  useEffect(() => {
+    void checkHealth();
+  }, []);
+
+  const updatePatch = async (patch: Partial<AppSettings>) => {
+    const next = await window.watchTogether.settings.update(patch);
+    onSettingsChanged(next);
+  };
+
+  const pickFolder = async () => {
+    const dir = await window.watchTogether.settings.pickDownloadDir();
+    if (dir) {
+      const next = await window.watchTogether.settings.get();
+      onSettingsChanged(next);
+    }
+  };
+
+  return (
+    <div className="max-w-3xl space-y-6 pb-10">
+      <div>
+        <h1 className="text-xl font-semibold tracking-tight text-[#F5F5F5]">Settings</h1>
+        <p className="text-xs text-[#9A9A9A]">Downloads, SyncPlay, server status, and updates</p>
+      </div>
+
+      {/* Account */}
+      <section className="rounded-xl border border-[#242424] bg-[#141414] p-5">
+        <div className="flex items-center justify-between">
+          <div>
+            <div className="text-sm font-medium text-[#F5F5F5]">Signed in as {session.username}</div>
+            <div className="mt-0.5 text-xs text-[#888888]">
+              {session.serverName} · {session.serverUrl}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void onLogout()}
+            className="flex items-center gap-1.5 rounded-lg border border-[#333333] bg-black px-3 py-1.5 text-xs font-medium text-[#F5F5F5] hover:border-[#6B2A2A] hover:text-[#F28B82]"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+            Sign Out
+          </button>
+        </div>
+      </section>
+
+      {/* Download preferences */}
+      <section className="space-y-4 rounded-xl border border-[#242424] bg-[#141414] p-5">
+        <h2 className="text-sm font-semibold text-[#F5F5F5]">Downloads &amp; Playback</h2>
+
+        <div>
+          <label className="mb-1.5 block text-xs text-[#9A9A9A]">Download Folder</label>
+          <div className="flex items-center gap-2">
+            <div className="flex-1 truncate rounded-lg border border-[#262626] bg-black px-3 py-2 font-mono text-xs text-[#CCCCCC]">
+              {settings.downloadDir}
+            </div>
+            <button
+              type="button"
+              onClick={() => void pickFolder()}
+              className="flex items-center gap-1.5 rounded-lg border border-[#333333] bg-black px-3 py-2 text-xs font-medium text-[#F5F5F5] hover:border-[#3DDC97]"
+            >
+              <FolderOpen className="h-3.5 w-3.5" />
+              Change
+            </button>
+          </div>
+        </div>
+
+        <div>
+          <label className="mb-1.5 block text-xs text-[#9A9A9A]">Default Download Quality</label>
+          <div className="grid grid-cols-3 gap-2">
+            {(['1080p', '720p', 'original'] as QualityProfile[]).map((q) => (
+              <button
+                key={q}
+                type="button"
+                onClick={() => void updatePatch({ defaultQuality: q })}
+                className={`rounded-lg border px-3 py-2 text-xs font-medium transition-colors ${
+                  settings.defaultQuality === q
+                    ? 'border-[#3DDC97] bg-[#0D261B] text-[#3DDC97]'
+                    : 'border-[#242424] bg-black text-[#9A9A9A] hover:text-[#F5F5F5]'
+                }`}
+              >
+                {q === '1080p' ? '1080p Smaller' : q === '720p' ? '720p Compact' : 'Original'}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <label className="flex cursor-pointer items-center justify-between rounded-lg border border-[#242424] bg-black px-3.5 py-3">
+          <div>
+            <div className="text-xs font-medium text-[#F5F5F5]">Auto-join open Watch Together room</div>
+            <div className="text-[11px] text-[#777777]">
+              Automatically join Ayush&apos;s room if one is already open when you click Watch with Ayush
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            checked={settings.autoJoinGroup}
+            onChange={(e) => void updatePatch({ autoJoinGroup: e.target.checked })}
+            className="h-4 w-4 accent-[#3DDC97]"
+          />
+        </label>
+      </section>
+
+      {/* Connection health */}
+      <section className="space-y-3 rounded-xl border border-[#242424] bg-[#141414] p-5">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-semibold text-[#F5F5F5]">System &amp; Server Health</h2>
+          <button
+            type="button"
+            onClick={() => void checkHealth()}
+            className="flex items-center gap-1.5 rounded-lg border border-[#2A2A2A] bg-black px-2.5 py-1 text-xs text-[#CCCCCC] hover:border-[#3DDC97]"
+          >
+            <RefreshCw className={`h-3 w-3 ${checkingHealth ? 'animate-spin' : ''}`} />
+            Recheck
+          </button>
+        </div>
+
+        {health && (
+          <div className="space-y-2 text-xs">
+            <StatusRow
+              label="Jellyfin"
+              detail={settings.jellyfinUrl}
+              ok={health.jellyfin}
+            />
+            <StatusRow
+              label="Seerr (Requests)"
+              detail={settings.seerrUrl}
+              ok={health.seerr}
+            />
+            <StatusRow
+              label="NVENC Transcoder"
+              detail={
+                health.transcoder.ok
+                  ? `${settings.transcoderUrl} · ${health.transcoder.nvenc ? 'NVENC' : 'CPU'} · Cache ${formatBytes(health.transcoder.cacheBytes)} / ${formatBytes(health.transcoder.maxCacheBytes)}`
+                  : health.transcoder.error || settings.transcoderUrl
+              }
+              ok={health.transcoder.ok}
+            />
+            <StatusRow
+              label="mpv Player"
+              detail={health.mpv.path || 'Not found (install mpv)'}
+              ok={health.mpv.available}
+            />
+          </div>
+        )}
+      </section>
+
+      {/* Software Updates */}
+      <section className="flex items-center justify-between rounded-xl border border-[#242424] bg-[#141414] p-5">
+        <div>
+          <h2 className="text-sm font-semibold text-[#F5F5F5]">Updates</h2>
+          <p className="mt-0.5 text-xs text-[#888888]">
+            {updateState.status === 'idle' && 'Updates download automatically from GitHub Releases.'}
+            {updateState.status === 'checking' && 'Checking for updates…'}
+            {updateState.status === 'not-available' &&
+              (updateState.message || `Up to date (${updateState.version || '0.1.0'})`)}
+            {updateState.status === 'available' && `Update v${updateState.version} found, downloading…`}
+            {updateState.status === 'downloading' && `Downloading update (${updateState.progress ?? 0}%)…`}
+            {updateState.status === 'downloaded' && `Update v${updateState.version} ready to install.`}
+            {updateState.status === 'error' && (updateState.message || 'Update check failed')}
+          </p>
+        </div>
+        {updateState.status === 'downloaded' ? (
+          <button
+            type="button"
+            onClick={() => void window.watchTogether.updates.installNow()}
+            className="rounded-lg bg-[#3DDC97] px-3.5 py-2 text-xs font-semibold text-black hover:bg-[#2EC584]"
+          >
+            Restart &amp; Update
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => void window.watchTogether.updates.check()}
+            className="rounded-lg border border-[#333333] bg-black px-3.5 py-2 text-xs font-medium text-[#F5F5F5] hover:border-[#3DDC97]"
+          >
+            Check for Updates
+          </button>
+        )}
+      </section>
+    </div>
+  );
+};
+
+const StatusRow: React.FC<{ label: string; detail: string; ok: boolean }> = ({
+  label,
+  detail,
+  ok,
+}) => (
+  <div className="flex items-center justify-between gap-4 rounded-lg border border-[#242424] bg-black px-3 py-2">
+    <div className="min-w-0">
+      <div className="font-medium text-[#F5F5F5]">{label}</div>
+      <div className="truncate font-mono text-[11px] text-[#777777]">{detail}</div>
+    </div>
+    {ok ? (
+      <span className="flex shrink-0 items-center gap-1 text-[#3DDC97]">
+        <CheckCircle2 className="h-4 w-4" />
+        OK
+      </span>
+    ) : (
+      <span className="flex shrink-0 items-center gap-1 text-[#F28B82]">
+        <XCircle className="h-4 w-4" />
+        Offline
+      </span>
+    )}
+  </div>
+);

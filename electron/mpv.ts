@@ -45,6 +45,11 @@ export function locateMpvBinary(resourcesPath?: string): string | null {
   if (resourcesPath) {
     if (process.platform === 'win32') {
       candidates.push(path.join(resourcesPath, 'mpv', 'mpv.exe'));
+    } else if (process.platform === 'darwin') {
+      candidates.push(
+        path.join(resourcesPath, 'mpv', 'mpv.app', 'Contents', 'MacOS', 'mpv'),
+        path.join(resourcesPath, 'mpv', 'mpv'),
+      );
     } else {
       candidates.push(path.join(resourcesPath, 'mpv', 'mpv'));
     }
@@ -182,7 +187,7 @@ export class MpvController extends EventEmitter {
     if (headless) {
       args.push('--vo=null', '--ao=null', '--force-window=no', '--no-terminal');
     } else {
-      args.push('--force-window=yes');
+      args.push('--force-window=yes', '--hwdec=auto-safe');
     }
 
     if (opts.startSec && opts.startSec > 0.5) {

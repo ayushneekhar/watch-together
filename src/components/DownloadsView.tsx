@@ -1,0 +1,258 @@
+import React, { useEffect, useState } from 'react';
+import {
+  FolderOpen,
+  HardDrive,
+  Pause,
+  Play,
+  RotateCcw,
+  Trash2,
+  Users,
+  X,
+} from 'lucide-react';
+import { formatBytes, formatDuration } from '../../shared/format';
+import type { DiskUsageSummary, DownloadEntry } from '../../shared/types';
+
+interface DownloadsViewProps {
+  downloads: DownloadEntry[];
+  onPlaySolo: (itemId: string) => Promise<void>;
+  onWatchTogether: (itemId: string) => Promise<void>;
+}
+
+export const DownloadsView: React.FC<DownloadsViewProps> = ({
+  downloads,
+  onPlaySolo,
+  onWatchTogether,
+}) => {
+  const [usage, setUsage] = useState<DiskUsageSummary | null>(null);
+
+  const refreshUsage = () => {
+    void window.watchTogether.downloads.getDiskUsage().then(setUsage).catch(() => {});
+  };
+
+  useEffect(() => {
+    refreshUsage();
+  }, [downloads]);
+
+  const active = downloads.filter((d) => d.status !== 'completed' && d.status !== 'cancelled');
+  const completed = downloads.filter((d) => d.status === 'completed');
+
+  return (
+    <div className="space-y-8 pb-10">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight text-[#F5F5F5]">Downloads</h1>
+          <p className="text-xs text-[#9A9A9A]">
+            Local copies play smoothly offline and stay in sync with Ayush
+          </p>
+        </div>
+
+        {usage && (
+          <div className="flex items-center gap-3 rounded-lg border border-[#242424] bg-[#141414] px-3.5 py-2">
+            <HardDrive className="h-4 w-4 text-[#3DDC97]" />
+            <div className="text-xs">
+              <span className="font-medium tabular-nums text-[#F5F5F5]">
+                {formatBytes(usage.usedBytes)}
+              </span>
+              <span className="text-[#888888]"> · {usage.totalFiles} local files</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void window.watchTogether.downloads.openFolder()}
+              className="ml-2 rounded border border-[#2C2C2C] bg-black px-2 py-1 text-[11px] text-[#CCCCCC] hover:border-[#3DDC97]"
+            >
+              Open Folder
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Active Queue */}
+      {active.length > 0 && (
+        <section className="space-y-2.5">
+          <h2 className="text-sm font-semibold text-[#F5F5F5]">Active Queue</h2>
+          {active.map((entry) => {
+            const isTranscoding = entry.status === 'transcoding';
+            const pct = isTranscoding
+              ? Math.round((entry.transcodeProgress || 0) * 100)
+              : entry.totalBytes > 0
+                ? Math.min(100, Math.round((entry.downloadedBytes / entry.totalBytes) * 100))
+                : 0;
+
+            return (
+              <div
+                key={entry.id}
+                className="rounded-xl border border-[#242424] bg-[#141414] p-4"
+              >
+                <div className="flex items-start justify-between gap-4">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="truncate text-sm font-medium text-[#F5F5F5]">
+                        {entry.title}
+                      </span>
+                      <span className="rounded border border-[#2A2A2A] bg-black px-1.5 py-0.5 text-[10px] uppercase text-[#9A9A9A]">
+                        {entry.quality}
+                      </span>
+                    </div>
+                    {entry.subtitle && (
+                      <div className="mt-0.5 text-xs text-[#888888]">{entry.subtitle}</div>
+                    )}
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {entry.status === 'paused' || entry.status === 'error' ? (
+                      <button
+                        type="button"
+                        onClick={() => void window.watchTogether.downloads.resume(entry.id)}
+                        className="flex items-center gap-1 rounded-lg border border-[#3DDC97] bg-[#0D261B] px-2.5 py-1.5 text-xs font-medium text-[#3DDC97]"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        Resume
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void window.watchTogether.downloads.pause(entry.id)}
+                        className="flex items-center gap-1 rounded-lg border border-[#2E2E2E] bg-black px-2.5 py-1.5 text-xs text-[#CCCCCC] hover:border-[#3DDC97]"
+                      >
+                        <Pause className="h-3.5 w-3.5" />
+                        Pause
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void window.watchTogether.downloads.cancel(entry.id)}
+                      className="rounded-lg border border-[#2E2E2E] bg-black p-1.5 text-[#888888] hover:border-[#6B2A2A] hover:text-[#F28B82]"
+                      title="Cancel download"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Progress bar */}
+                <div className="mt-3">
+                  <div className="mb-1.5 flex items-center justify-between text-[11px] tabular-nums text-[#9A9A9A]">
+                    <span>
+                      {entry.status === 'queued' && 'Queued'}
+                      {entry.status === 'transcoding' &&
+                        `Encoding on server (${pct}%${entry.transcodeSpeed ? ` · ${entry.transcodeSpeed}` : ''})`}
+                      {entry.status === 'downloading' &&
+                        `${formatBytes(entry.downloadedBytes)} / ${entry.totalBytes > 0 ? formatBytes(entry.totalBytes) : '…'} (${pct}%)`}
+                      {entry.status === 'paused' &&
+                        `Paused · ${formatBytes(entry.downloadedBytes)} saved`}
+                      {entry.status === 'error' && (entry.error || 'Error')}
+                    </span>
+                    <span>
+                      {entry.status === 'downloading' && entry.speedBytesPerSec > 0
+                        ? `${formatBytes(entry.speedBytesPerSec)}/s · ETA ${formatDuration(entry.etaSeconds)}`
+                        : entry.status === 'transcoding' && entry.transcodeEtaSeconds !== undefined
+                          ? `ETA ${formatDuration(entry.transcodeEtaSeconds)}`
+                          : ''}
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-black">
+                    <div
+                      className={`h-full transition-all duration-300 ${
+                        entry.status === 'error' ? 'bg-[#C94A4A]' : 'bg-[#3DDC97]'
+                      }`}
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </section>
+      )}
+
+      {/* Completed Local Library */}
+      <section className="space-y-3">
+        <h2 className="text-sm font-semibold text-[#F5F5F5]">
+          Ready to Watch ({completed.length})
+        </h2>
+
+        {completed.length === 0 ? (
+          <div className="rounded-xl border border-[#242424] bg-[#141414] p-10 text-center">
+            <p className="text-sm font-medium text-[#CCCCCC]">No local copies yet</p>
+            <p className="mt-1 text-xs text-[#777777]">
+              Pick a movie or episode in Library and hit Download so it plays smoothly without
+              buffering.
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            {completed.map((entry) => (
+              <div
+                key={entry.id}
+                className="flex flex-col gap-3 rounded-xl border border-[#242424] bg-[#141414] p-3.5 sm:flex-row sm:items-center"
+              >
+                <div className="h-16 w-11 shrink-0 overflow-hidden rounded border border-[#242424] bg-black">
+                  {entry.posterUrl ? (
+                    <img
+                      src={entry.posterUrl}
+                      alt={entry.title}
+                      className="h-full w-full object-cover"
+                    />
+                  ) : null}
+                </div>
+
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className="truncate text-sm font-medium text-[#F5F5F5]">
+                      {entry.title}
+                    </span>
+                    <span className="rounded border border-[#2A2A2A] bg-black px-1.5 py-0.5 text-[10px] uppercase text-[#9A9A9A]">
+                      {entry.quality}
+                    </span>
+                  </div>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs tabular-nums text-[#888888]">
+                    {entry.subtitle && <span>{entry.subtitle}</span>}
+                    <span>{formatBytes(entry.totalBytes)}</span>
+                    {entry.subtitles.length > 0 && (
+                      <span>· {entry.subtitles.length} external sub(s)</span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void onWatchTogether(entry.itemId)}
+                    className="flex items-center gap-1.5 rounded-lg bg-[#3DDC97] px-3.5 py-2 text-xs font-semibold text-black hover:bg-[#2EC584]"
+                  >
+                    <Users className="h-3.5 w-3.5" />
+                    Watch with Ayush
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void onPlaySolo(entry.itemId)}
+                    className="flex items-center gap-1.5 rounded-lg border border-[#2E2E2E] bg-black px-3 py-2 text-xs font-medium text-[#F5F5F5] hover:border-[#3DDC97]"
+                  >
+                    <Play className="h-3.5 w-3.5 fill-current" />
+                    Play
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void window.watchTogether.downloads.openFolder(entry.id)}
+                    className="rounded-lg border border-[#2E2E2E] bg-black p-2 text-[#9A9A9A] hover:border-[#3DDC97] hover:text-[#F5F5F5]"
+                    title="Show in folder"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void window.watchTogether.downloads.deleteLocal(entry.id)}
+                    className="rounded-lg border border-[#2E2E2E] bg-black p-2 text-[#9A9A9A] hover:border-[#6B2A2A] hover:text-[#F28B82]"
+                    title="Delete local copy"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+};
