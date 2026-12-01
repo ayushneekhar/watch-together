@@ -111,16 +111,27 @@ jobs:
       - name: Download & extract macOS mpv bundles (arm64 + x64)
         shell: bash
         run: |
-          mkdir -p resources/mpv-arm64 resources/mpv-x64
-          curl -fSL "https://laboratory.stolendata.net/~djinn/mpv_osx/mpv-arm64-latest.tar.gz" -o mpv-arm64.tar.gz
-          tar -xzf mpv-arm64.tar.gz -C resources/mpv-arm64
-          rm -f mpv-arm64.tar.gz
-          test -x resources/mpv-arm64/mpv.app/Contents/MacOS/mpv
+          extract_mpv() {
+            local url="$1"
+            local dest="$2"
+            local tmpdir
+            tmpdir="$(mktemp -d)"
+            curl -fSL "$url" -o "$tmpdir/mpv.tar.gz"
+            tar -xzf "$tmpdir/mpv.tar.gz" -C "$tmpdir"
+            local app_path
+            app_path="$(find "$tmpdir" -maxdepth 3 -type d -name 'mpv.app' | head -n 1)"
+            if [[ -z "$app_path" ]]; then
+              echo "mpv.app not found in $url" >&2
+              exit 1
+            fi
+            mkdir -p "$dest"
+            mv "$app_path" "$dest/mpv.app"
+            rm -rf "$tmpdir"
+            test -x "$dest/mpv.app/Contents/MacOS/mpv"
+          }
 
-          curl -fSL "https://laboratory.stolendata.net/~djinn/mpv_osx/mpv-latest.tar.gz" -o mpv-x64.tar.gz
-          tar -xzf mpv-x64.tar.gz -C resources/mpv-x64
-          rm -f mpv-x64.tar.gz
-          test -x resources/mpv-x64/mpv.app/Contents/MacOS/mpv
+          extract_mpv "https://laboratory.stolendata.net/~djinn/mpv_osx/mpv-arm64-latest.tar.gz" "resources/mpv-arm64"
+          extract_mpv "https://laboratory.stolendata.net/~djinn/mpv_osx/mpv-latest.tar.gz" "resources/mpv-x64"
       - name: Build renderer and Electron main
         run: |
           npm run build:renderer
