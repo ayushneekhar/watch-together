@@ -5,6 +5,7 @@ import type { MediaItem, QualityProfile } from '../../shared/types';
 interface MissingDownloadModalProps {
   item: MediaItem;
   defaultQuality: QualityProfile;
+  description: string;
   onDownloadFirst: (itemId: string, quality: QualityProfile) => Promise<void>;
   onLinkExisting: (itemId: string) => Promise<void>;
   onStreamFallback: (itemId: string) => Promise<void>;
@@ -14,6 +15,7 @@ interface MissingDownloadModalProps {
 export const MissingDownloadModal: React.FC<MissingDownloadModalProps> = ({
   item,
   defaultQuality,
+  description,
   onDownloadFirst,
   onLinkExisting,
   onStreamFallback,
@@ -44,10 +46,7 @@ export const MissingDownloadModal: React.FC<MissingDownloadModalProps> = ({
           </button>
         </div>
 
-        <p className="mt-4 text-xs leading-relaxed text-[#CCCCCC]">
-          Downloading first gives you zero buffering on slow Wi-Fi while staying in sync with Ayush.
-          Or you can stream directly right now.
-        </p>
+        <p className="mt-4 text-xs leading-relaxed text-[#CCCCCC]">{description}</p>
 
         <div className="mt-4 grid grid-cols-3 gap-2">
           {(['720p', '1080p', 'original'] as QualityProfile[]).map((q) => (

@@ -57,7 +57,9 @@ export const LoginView: React.FC<LoginViewProps> = ({ initialSettings, onSuccess
   };
 
   return (
-    <div className="flex h-full w-full items-center justify-center bg-black px-6">
+    <div className="flex h-full w-full flex-col bg-black">
+      <div className="titlebar-drag h-10 w-full shrink-0" />
+      <div className="flex flex-1 items-center justify-center px-6 pb-10">
       <div className="w-full max-w-md rounded-xl border border-[#242424] bg-[#141414] p-8">
         <div className="mb-7 flex items-center gap-3">
           <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-[#2A2A2A] bg-black">
@@ -173,6 +175,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ initialSettings, onSuccess
             Password is never saved. Tokens are encrypted locally.
           </p>
         </form>
+      </div>
       </div>
     </div>
   );

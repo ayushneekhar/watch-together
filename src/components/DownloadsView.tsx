@@ -22,6 +22,8 @@ import { LinkFolderModal } from './LinkFolderModal';
 
 interface DownloadsViewProps {
   downloads: DownloadEntry[];
+  subtitle: string;
+  watchButtonLabel: string;
   onPlaySolo: (itemId: string) => Promise<void>;
   onWatchTogether: (itemId: string) => Promise<void>;
   onToast?: (msg: string) => void;
@@ -29,6 +31,8 @@ interface DownloadsViewProps {
 
 export const DownloadsView: React.FC<DownloadsViewProps> = ({
   downloads,
+  subtitle,
+  watchButtonLabel,
   onPlaySolo,
   onWatchTogether,
   onToast,
@@ -70,9 +74,7 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-[#F5F5F5]">Downloads</h1>
-          <p className="text-xs text-[#9A9A9A]">
-            Local copies play smoothly offline and stay in sync with Ayush
-          </p>
+          <p className="text-xs text-[#9A9A9A]">{subtitle}</p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
@@ -272,7 +274,7 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
                     className="flex items-center gap-1.5 rounded-lg bg-[#3DDC97] px-3.5 py-2 text-xs font-semibold text-black hover:bg-[#2EC584]"
                   >
                     <Users className="h-3.5 w-3.5" />
-                    Watch with Ayush
+                    {watchButtonLabel}
                   </button>
                   <button
                     type="button"

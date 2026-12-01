@@ -86,6 +86,7 @@ const api: WatchTogetherApi = {
     installNow: () => ipcRenderer.invoke('updates:installNow'),
     onStateChanged: (cb) => subscribe<UpdateState>('updates:state', cb),
   },
+  platform: process.platform,
 };
 
 contextBridge.exposeInMainWorld('watchTogether', api);

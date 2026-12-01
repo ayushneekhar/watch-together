@@ -1,21 +1,53 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Loader2, RefreshCw, Search, X } from 'lucide-react';
-import type { DownloadEntry, HomeData, MediaItem } from '../../shared/types';
+import { Film, Loader2, Plus, RefreshCw, Search, Tv, X } from 'lucide-react';
+import type {
+  DownloadEntry,
+  HomeData,
+  MediaItem,
+  SeerrDetail,
+  SeerrItem,
+} from '../../shared/types';
+import { DragScrollRow } from './DragScrollRow';
 import { PosterCard } from './PosterCard';
+import { SeerrRequestModal } from './SeerrRequestModal';
 
 interface HomeViewProps {
   downloads: DownloadEntry[];
+  subtitle: string;
+  seerrConnected: boolean;
   onSelectItem: (item: MediaItem) => void;
 }
 
-export const HomeView: React.FC<HomeViewProps> = ({ downloads, onSelectItem }) => {
+function seerrBadgeLabel(status?: number): { label: string; cls: string } {
+  if (status === 5) {
+    return { label: 'Available', cls: 'border-[#3DDC97]/50 bg-[#0D261B] text-[#3DDC97]' };
+  }
+  if (status === 3) {
+    return { label: 'Downloading', cls: 'border-[#524522] bg-[#1F1A0D] text-[#E6C56B]' };
+  }
+  if (status === 2 || status === 4) {
+    return { label: 'Requested', cls: 'border-[#333333] bg-[#1C1C1C] text-[#CCCCCC]' };
+  }
+  return { label: 'Request', cls: 'border-[#3DDC97]/40 bg-black/85 text-[#3DDC97]' };
+}
+
+export const HomeView: React.FC<HomeViewProps> = ({
+  downloads,
+  subtitle,
+  seerrConnected,
+  onSelectItem,
+}) => {
   const [data, setData] = useState<HomeData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<'all' | 'movies' | 'shows'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<MediaItem[] | null>(null);
+  const [seerrResults, setSeerrResults] = useState<SeerrItem[] | null>(null);
   const [searching, setSearching] = useState(false);
+
+  const [selectedSeerrDetail, setSelectedSeerrDetail] = useState<SeerrDetail | null>(null);
+  const [loadingSeerrDetail, setLoadingSeerrDetail] = useState(false);
 
   const loadHome = async () => {
     setLoading(true);
@@ -38,18 +70,45 @@ export const HomeView: React.FC<HomeViewProps> = ({ downloads, onSelectItem }) =
     const q = searchQuery.trim();
     if (!q) {
       setSearchResults(null);
+      setSeerrResults(null);
       return;
     }
+    let cancelled = false;
     const timer = setTimeout(() => {
       setSearching(true);
-      void window.watchTogether.library
-        .search(q)
-        .then((res) => setSearchResults(res))
-        .catch(() => setSearchResults([]))
-        .finally(() => setSearching(false));
+      const libPromise = window.watchTogether.library.search(q).catch(() => [] as MediaItem[]);
+      const seerrPromise = seerrConnected
+        ? window.watchTogether.seerr.search(q).catch(() => [] as SeerrItem[])
+        : Promise.resolve([] as SeerrItem[]);
+
+      void Promise.all([libPromise, seerrPromise])
+        .then(([libItems, sItems]) => {
+          if (cancelled) return;
+          setSearchResults(libItems);
+          // Prioritize items not already fully available in Jellyfin, still keeping partial/requested visible
+          setSeerrResults(sItems.filter((s) => s.mediaInfo?.status !== 5));
+        })
+        .finally(() => {
+          if (!cancelled) setSearching(false);
+        });
     }, 280);
-    return () => clearTimeout(timer);
-  }, [searchQuery]);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [searchQuery, seerrConnected]);
+
+  const openSeerrItem = async (item: SeerrItem) => {
+    setLoadingSeerrDetail(true);
+    try {
+      const detail = await window.watchTogether.seerr.getDetail(item.mediaType, item.id);
+      setSelectedSeerrDetail(detail);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load request details');
+    } finally {
+      setLoadingSeerrDetail(false);
+    }
+  };
 
   const downloadMap = useMemo(() => {
     const map = new Map<string, DownloadEntry>();
@@ -68,18 +127,18 @@ export const HomeView: React.FC<HomeViewProps> = ({ downloads, onSelectItem }) =
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-[#F5F5F5]">Library</h1>
-          <p className="text-xs text-[#9A9A9A]">
-            Download anything to watch locally in sync with Ayush
-          </p>
+          <p className="text-xs text-[#9A9A9A]">{subtitle}</p>
         </div>
         <div className="flex items-center gap-2">
-          <div className="relative w-64">
+          <div className="relative w-72">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#666666]" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Filter library…"
+              placeholder={
+                seerrConnected ? 'Search library or request new…' : 'Search library…'
+              }
               className="w-full rounded-lg border border-[#242424] bg-[#141414] py-1.5 pl-8 pr-7 text-xs text-[#F5F5F5] placeholder-[#666666] outline-none focus:border-[#3DDC97]"
             />
             {searchQuery && (
@@ -109,32 +168,104 @@ export const HomeView: React.FC<HomeViewProps> = ({ downloads, onSelectItem }) =
         </div>
       )}
 
-      {/* Search mode */}
+      {/* Search mode (Library + Seerr Request results) */}
       {searchResults !== null ? (
-        <section>
-          <div className="mb-3 flex items-center gap-2">
-            <h2 className="text-sm font-semibold text-[#F5F5F5]">
-              Results for &ldquo;{searchQuery}&rdquo;
-            </h2>
-            {searching && <Loader2 className="h-3.5 w-3.5 animate-spin text-[#3DDC97]" />}
-          </div>
-          {searchResults.length === 0 && !searching ? (
-            <p className="text-xs text-[#888888]">
-              Nothing in your library matched. Try the Discover tab to request it.
-            </p>
-          ) : (
-            <div className="flex flex-wrap gap-4">
-              {searchResults.map((item) => (
-                <PosterCard
-                  key={item.id}
-                  item={item}
-                  download={downloadMap.get(item.id)}
-                  onClick={() => onSelectItem(item)}
-                />
-              ))}
+        <div className="space-y-8">
+          <section>
+            <div className="mb-3 flex items-center gap-2">
+              <h2 className="text-sm font-semibold text-[#F5F5F5]">
+                In Your Library ({searchResults.length})
+              </h2>
+              {searching && <Loader2 className="h-3.5 w-3.5 animate-spin text-[#3DDC97]" />}
             </div>
+            {searchResults.length === 0 && !searching ? (
+              <p className="text-xs text-[#888888]">
+                Not in your Jellyfin library yet.
+                {seerrConnected ? ' You can request it below.' : ''}
+              </p>
+            ) : (
+              <div className="flex flex-wrap gap-4">
+                {searchResults.map((item) => (
+                  <PosterCard
+                    key={item.id}
+                    item={item}
+                    download={downloadMap.get(item.id)}
+                    onClick={() => onSelectItem(item)}
+                  />
+                ))}
+              </div>
+            )}
+          </section>
+
+          {seerrConnected && seerrResults && (
+            <section className="border-t border-[#1F1F1F] pt-6">
+              <div className="mb-3 flex items-center gap-2">
+                <Plus className="h-4 w-4 text-[#3DDC97]" />
+                <h2 className="text-sm font-semibold text-[#F5F5F5]">
+                  Request via Seerr ({seerrResults.length})
+                </h2>
+              </div>
+              {seerrResults.length === 0 && !searching ? (
+                <p className="text-xs text-[#888888]">No additional titles found to request.</p>
+              ) : (
+                <div className="flex flex-wrap gap-4">
+                  {seerrResults.map((item) => {
+                    const badge = seerrBadgeLabel(item.mediaInfo?.status);
+                    return (
+                      <button
+                        key={`${item.mediaType}-${item.id}`}
+                        type="button"
+                        onClick={() => void openSeerrItem(item)}
+                        className="group flex w-40 shrink-0 flex-col text-left outline-none"
+                      >
+                        <div className="relative aspect-[2/3] w-full overflow-hidden rounded-lg border border-[#242424] bg-[#141414] transition-colors group-hover:border-[#3DDC97]">
+                          {item.posterUrl ? (
+                            <img
+                              src={item.posterUrl}
+                              alt={item.title}
+                              loading="lazy"
+                              className="h-full w-full object-cover"
+                            />
+                          ) : (
+                            <div className="flex h-full w-full items-center justify-center text-[#444444]">
+                              {item.mediaType === 'tv' ? (
+                                <Tv className="h-8 w-8" />
+                              ) : (
+                                <Film className="h-8 w-8" />
+                              )}
+                            </div>
+                          )}
+                          <span
+                            className={`absolute right-2 top-2 rounded border px-1.5 py-0.5 text-[10px] font-medium ${badge.cls}`}
+                          >
+                            {badge.label}
+                          </span>
+                        </div>
+                        <div className="mt-2 px-0.5">
+                          <div className="truncate text-xs font-medium text-[#F5F5F5] group-hover:text-[#3DDC97]">
+                            {item.title}
+                          </div>
+                          <div className="mt-0.5 flex items-center justify-between text-[11px] text-[#9A9A9A]">
+                            <span>
+                              {item.releaseDate
+                                ? item.releaseDate.slice(0, 4)
+                                : item.mediaType.toUpperCase()}
+                            </span>
+                            {item.voteAverage ? (
+                              <span className="tabular-nums text-[#666666]">
+                                {item.voteAverage.toFixed(1)}
+                              </span>
+                            ) : null}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
           )}
-        </section>
+        </div>
       ) : loading && !data ? (
         <div className="flex items-center gap-2 py-20 text-xs text-[#9A9A9A]">
           <Loader2 className="h-4 w-4 animate-spin text-[#3DDC97]" />
@@ -146,7 +277,7 @@ export const HomeView: React.FC<HomeViewProps> = ({ downloads, onSelectItem }) =
           {data.continueWatching.length > 0 && (
             <section>
               <h2 className="mb-3 text-sm font-semibold text-[#F5F5F5]">Continue Watching</h2>
-              <div className="flex gap-4 overflow-x-auto pb-2">
+              <DragScrollRow>
                 {data.continueWatching.map((item) => (
                   <PosterCard
                     key={item.id}
@@ -156,7 +287,7 @@ export const HomeView: React.FC<HomeViewProps> = ({ downloads, onSelectItem }) =
                     wide
                   />
                 ))}
-              </div>
+              </DragScrollRow>
             </section>
           )}
 
@@ -164,7 +295,7 @@ export const HomeView: React.FC<HomeViewProps> = ({ downloads, onSelectItem }) =
           {data.recentlyAdded.length > 0 && (
             <section>
               <h2 className="mb-3 text-sm font-semibold text-[#F5F5F5]">Recently Added</h2>
-              <div className="flex gap-4 overflow-x-auto pb-2">
+              <DragScrollRow>
                 {data.recentlyAdded.map((item) => (
                   <PosterCard
                     key={item.id}
@@ -173,7 +304,7 @@ export const HomeView: React.FC<HomeViewProps> = ({ downloads, onSelectItem }) =
                     onClick={() => onSelectItem(item)}
                   />
                 ))}
-              </div>
+              </DragScrollRow>
             </section>
           )}
 
@@ -232,6 +363,22 @@ export const HomeView: React.FC<HomeViewProps> = ({ downloads, onSelectItem }) =
           )}
         </>
       ) : null}
+
+      {loadingSeerrDetail && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75">
+          <div className="flex items-center gap-2 rounded-lg border border-[#242424] bg-[#141414] px-4 py-3 text-xs text-[#F5F5F5]">
+            <Loader2 className="h-4 w-4 animate-spin text-[#3DDC97]" />
+            Loading request details…
+          </div>
+        </div>
+      )}
+
+      {selectedSeerrDetail && (
+        <SeerrRequestModal
+          detail={selectedSeerrDetail}
+          onClose={() => setSelectedSeerrDetail(null)}
+        />
+      )}
     </div>
   );
 };

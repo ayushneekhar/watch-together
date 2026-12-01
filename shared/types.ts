@@ -395,4 +395,5 @@ export interface WatchTogetherApi {
     installNow: () => Promise<void>;
     onStateChanged: (cb: (state: UpdateState) => void) => () => void;
   };
+  platform: string;
 }

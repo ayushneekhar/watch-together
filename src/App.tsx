@@ -8,6 +8,7 @@ import {
   Settings,
   Users,
 } from 'lucide-react';
+import { getPartnerCopy } from '../shared/partner';
 import type {
   AppSettings,
   AuthSession,
@@ -189,14 +190,17 @@ export const App: React.FC = () => {
   ).length;
 
   const openRoomToJoin = !syncPlay.inGroup ? syncPlay.availableGroups[0] : undefined;
+  const partner = getPartnerCopy(session.username);
+  const isMac = window.watchTogether.platform === 'darwin';
 
   return (
     <div className="flex h-full w-full flex-col bg-black text-[#F5F5F5]">
       <div className="flex min-h-0 flex-1">
         {/* Sidebar */}
         <aside className="flex w-56 shrink-0 flex-col border-r border-[#1F1F1F] bg-[#0A0A0A]">
-          {/* macOS traffic light safe drag zone */}
-          <div className="titlebar-drag flex h-14 items-center gap-2.5 border-b border-[#1A1A1A] px-5 pt-2">
+          {/* macOS traffic light drag clearance */}
+          {isMac && <div className="titlebar-drag h-10 shrink-0" />}
+          <div className="titlebar-drag flex h-12 shrink-0 items-center gap-2.5 border-b border-[#1A1A1A] px-5">
             <div className="flex h-7 w-7 items-center justify-center rounded-md border border-[#262626] bg-black">
               <Play className="h-3.5 w-3.5 fill-[#3DDC97] text-[#3DDC97]" />
             </div>
@@ -257,6 +261,11 @@ export const App: React.FC = () => {
 
         {/* Main Content */}
         <div className="flex min-w-0 flex-1 flex-col bg-black">
+          {/* Full-width draggable top window bar */}
+          <div className="titlebar-drag flex h-10 shrink-0 items-center justify-end border-b border-[#141414] bg-black px-5">
+            <span className="text-[11px] text-[#555555]">{session.serverName}</span>
+          </div>
+
           {/* Open SyncPlay room banner (auto-discovered!) */}
           {openRoomToJoin && (
             <div className="flex items-center justify-between gap-4 border-b border-[#1E3B2E] bg-[#0D261B] px-6 py-2.5">
@@ -283,14 +292,21 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          <main className="min-h-0 flex-1 overflow-y-auto px-7 pt-6">
+          <main className="min-h-0 flex-1 overflow-y-auto px-7 pt-5">
             {tab === 'home' && (
-              <HomeView downloads={downloads} onSelectItem={setSelectedItem} />
+              <HomeView
+                downloads={downloads}
+                subtitle={partner.librarySubtitle}
+                seerrConnected={session.seerrConnected}
+                onSelectItem={setSelectedItem}
+              />
             )}
             {tab === 'discover' && <DiscoverView seerrConnected={session.seerrConnected} />}
             {tab === 'downloads' && (
               <DownloadsView
                 downloads={downloads}
+                subtitle={partner.downloadsSubtitle}
+                watchButtonLabel={partner.watchButtonLabel}
                 onPlaySolo={(id) => handlePlaySolo(id, false)}
                 onWatchTogether={handleWatchTogether}
                 onToast={showToast}
@@ -301,6 +317,7 @@ export const App: React.FC = () => {
                 session={session}
                 settings={settings}
                 updateState={updateState}
+                autoJoinDescription={partner.autoJoinDescription}
                 onSettingsChanged={setSettings}
                 onLogout={handleLogout}
               />
@@ -318,6 +335,7 @@ export const App: React.FC = () => {
           item={selectedItem}
           downloads={downloads}
           defaultQuality={settings.defaultQuality}
+          watchButtonLabel={partner.watchButtonLabel}
           onClose={() => setSelectedItem(null)}
           onStartDownload={handleStartDownload}
           onLinkFile={async (itemId) => {
@@ -333,6 +351,7 @@ export const App: React.FC = () => {
         <MissingDownloadModal
           item={syncPlay.waitingForDownloadItem}
           defaultQuality={settings.defaultQuality}
+          description={partner.missingDownloadCopy}
           onDownloadFirst={async (itemId, quality) => {
             await handleStartDownload(itemId, quality);
             setTab('downloads');

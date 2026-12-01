@@ -17,6 +17,7 @@ interface ItemDetailModalProps {
   item: MediaItem;
   downloads: DownloadEntry[];
   defaultQuality: QualityProfile;
+  watchButtonLabel: string;
   onClose: () => void;
   onStartDownload: (itemId: string, quality: QualityProfile) => Promise<void>;
   onLinkFile: (itemId: string) => Promise<void>;
@@ -34,6 +35,7 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
   item,
   downloads,
   defaultQuality,
+  watchButtonLabel,
   onClose,
   onStartDownload,
   onLinkFile,
@@ -236,7 +238,7 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                     ) : (
                       <Users className="h-4 w-4" />
                     )}
-                    Watch with Ayush
+                    {watchButtonLabel}
                   </button>
 
                   {currentDownload?.status === 'completed' ? (

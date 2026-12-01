@@ -19,6 +19,7 @@ interface SettingsViewProps {
   session: AuthSession;
   settings: AppSettings;
   updateState: UpdateState;
+  autoJoinDescription: string;
   onSettingsChanged: (next: AppSettings) => void;
   onLogout: () => Promise<void>;
 }
@@ -27,6 +28,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   session,
   settings,
   updateState,
+  autoJoinDescription,
   onSettingsChanged,
   onLogout,
 }) => {
@@ -136,9 +138,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <label className="flex cursor-pointer items-center justify-between rounded-lg border border-[#242424] bg-black px-3.5 py-3">
           <div>
             <div className="text-xs font-medium text-[#F5F5F5]">Auto-join open Watch Together room</div>
-            <div className="text-[11px] text-[#777777]">
-              Automatically join Ayush&apos;s room if one is already open when you click Watch with Ayush
-            </div>
+            <div className="text-[11px] text-[#777777]">{autoJoinDescription}</div>
           </div>
           <input
             type="checkbox"
