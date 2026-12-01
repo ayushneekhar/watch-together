@@ -41,11 +41,27 @@ interface ProbeStream {
   index: number;
   codec_type?: string;
   codec_name?: string;
+  avg_frame_rate?: string;
 }
 
 interface ProbeOutput {
   streams?: ProbeStream[];
   format?: { duration?: string };
+}
+
+function parseFrameRate(rate?: string): number {
+  if (!rate) return 24;
+  const parts = rate.split('/');
+  if (parts.length === 2) {
+    const num = Number(parts[0]);
+    const den = Number(parts[1]);
+    if (Number.isFinite(num) && Number.isFinite(den) && den > 0 && num > 0) {
+      const val = num / den;
+      if (val >= 10 && val <= 120) return val;
+    }
+  }
+  const f = Number(rate);
+  return Number.isFinite(f) && f >= 10 && f <= 120 ? f : 24;
 }
 
 const TEXT_SUB_COPY_CODECS = new Set(['ass', 'ssa', 'subrip', 'srt', 'webvtt']);
@@ -279,7 +295,7 @@ export class TranscoderManager {
           '-v',
           'error',
           '-show_entries',
-          'stream=index,codec_type,codec_name:format=duration',
+          'stream=index,codec_type,codec_name,avg_frame_rate:format=duration',
           '-of',
           'json',
           filePath,
@@ -406,6 +422,9 @@ export class TranscoderManager {
 
     let lastError = 'Transcode failed';
 
+    const videoStream = (probe.streams || []).find((s) => s.codec_type === 'video');
+    const sourceFps = parseFrameRate(videoStream?.avg_frame_rate);
+
     for (const attempt of attempts) {
       if (job.cancelled) return;
       job.encoder = attempt.label;
@@ -413,7 +432,7 @@ export class TranscoderManager {
       job.updatedAt = Date.now();
 
       const args = this.buildFfmpegArgs(job, probe, attempt.useNvenc);
-      const result = await this.spawnFfmpeg(job, args);
+      const result = await this.spawnFfmpeg(job, args, sourceFps);
 
       if (job.cancelled) return;
 
@@ -466,14 +485,33 @@ export class TranscoderManager {
   private spawnFfmpeg(
     job: InternalJob,
     args: string[],
+    sourceFps: number,
   ): Promise<{ ok: boolean; error?: string }> {
     return new Promise((resolve) => {
       const proc = spawn(this.ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
       job.proc = proc;
 
+      const startedAt = Date.now();
       let stderrBuf = '';
       let stdoutLineBuf = '';
       let lastSpeedFloat = 0;
+      let sawValidOutTime = false;
+
+      const updateProgressFromSec = (currentSec: number) => {
+        if (job.durationSeconds <= 0 || currentSec < 0) return;
+        job.progress = Math.max(0, Math.min(0.995, currentSec / job.durationSeconds));
+        const elapsedSec = (Date.now() - startedAt) / 1000;
+        let effectiveSpeed = lastSpeedFloat;
+        if (effectiveSpeed <= 0 && elapsedSec >= 0.5 && currentSec > 0) {
+          effectiveSpeed = currentSec / elapsedSec;
+          job.speed = `${effectiveSpeed.toFixed(1)}x`;
+        }
+        if (effectiveSpeed > 0) {
+          const remainingMediaSec = Math.max(0, job.durationSeconds - currentSec);
+          job.etaSeconds = Math.ceil(remainingMediaSec / effectiveSpeed);
+        }
+        job.updatedAt = Date.now();
+      };
 
       proc.stderr.on('data', (chunk: Buffer) => {
         stderrBuf = (stderrBuf + chunk.toString('utf-8')).slice(-2000);
@@ -491,21 +529,21 @@ export class TranscoderManager {
           const v = line.slice(eq + 1).trim();
 
           if (k === 'speed') {
-            job.speed = v;
             const parsedSpeed = parseFloat(v.replace(/x$/i, ''));
             if (Number.isFinite(parsedSpeed) && parsedSpeed > 0) {
               lastSpeedFloat = parsedSpeed;
+              job.speed = v;
             }
           } else if (k === 'out_time_us' || k === 'out_time_ms') {
             const us = Number(v);
-            if (Number.isFinite(us) && us >= 0 && job.durationSeconds > 0) {
-              const currentSec = us / 1_000_000;
-              job.progress = Math.max(0, Math.min(0.995, currentSec / job.durationSeconds));
-              if (lastSpeedFloat > 0) {
-                const remainingMediaSec = Math.max(0, job.durationSeconds - currentSec);
-                job.etaSeconds = Math.ceil(remainingMediaSec / lastSpeedFloat);
-              }
-              job.updatedAt = Date.now();
+            if (Number.isFinite(us) && us >= 0) {
+              sawValidOutTime = true;
+              updateProgressFromSec(us / 1_000_000);
+            }
+          } else if (k === 'frame' && !sawValidOutTime) {
+            const frames = Number(v);
+            if (Number.isFinite(frames) && frames > 0 && sourceFps > 0) {
+              updateProgressFromSec(frames / sourceFps);
             }
           }
         }
