@@ -1,0 +1,683 @@
+import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  SpeedTracker,
+  buildDownloadFilePath,
+  resolveResumeStrategy,
+  sanitizeFilename,
+} from '../shared/download-utils';
+import type {
+  DiskUsageSummary,
+  DownloadEntry,
+  DownloadedSubtitle,
+  MediaItem,
+  QualityProfile,
+  TranscoderHealth,
+} from '../shared/types';
+import type { JellyfinClient } from './jellyfin';
+import type { AppStorage } from './storage';
+
+interface TranscodeJobResponse {
+  id: string;
+  itemId: string;
+  profile: '1080p' | '720p';
+  status: 'queued' | 'transcoding' | 'ready' | 'error' | 'cancelled';
+  progress: number;
+  speed?: string;
+  etaSeconds?: number;
+  sizeBytes: number;
+  fileName: string;
+  error?: string;
+}
+
+const MAX_RETRIES = 6;
+
+export class DownloadManager extends EventEmitter {
+  private entries = new Map<string, DownloadEntry>();
+  private activeId: string | null = null;
+  private abortController: AbortController | null = null;
+  private retryTimers = new Map<string, NodeJS.Timeout>();
+  private retryCounts = new Map<string, number>();
+  private pumping = false;
+  private lastEmitMs = 0;
+
+  constructor(
+    private readonly storage: AppStorage,
+    private readonly jellyfin: JellyfinClient,
+  ) {
+    super();
+    this.loadFromDisk();
+  }
+
+  private loadFromDisk(): void {
+    const saved = this.storage.getDownloads();
+    for (const entry of saved) {
+      if (entry.status === 'completed' && !fs.existsSync(entry.filePath)) {
+        // Local file was deleted externally; skip or mark cancelled
+        continue;
+      }
+      if (entry.status === 'downloading' || entry.status === 'transcoding') {
+        // Re-queue for automatic resume after app restart
+        entry.status = 'queued';
+        entry.speedBytesPerSec = 0;
+        entry.etaSeconds = undefined;
+      }
+      if (entry.partPath && fs.existsSync(entry.partPath)) {
+        try {
+          entry.downloadedBytes = fs.statSync(entry.partPath).size;
+        } catch {
+          // ignore
+        }
+      }
+      this.entries.set(entry.id, entry);
+    }
+    this.persist();
+  }
+
+  resumePendingOnStartup(): void {
+    this.pumpQueue();
+  }
+
+  list(): DownloadEntry[] {
+    return Array.from(this.entries.values()).sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  findCompletedByItemId(itemId: string): DownloadEntry | undefined {
+    for (const entry of this.entries.values()) {
+      if (entry.itemId === itemId && entry.status === 'completed' && fs.existsSync(entry.filePath)) {
+        return entry;
+      }
+    }
+    return undefined;
+  }
+
+  getDiskUsage(): DiskUsageSummary {
+    const downloadDir = this.storage.getSettings().downloadDir;
+    let totalFiles = 0;
+    let usedBytes = 0;
+    for (const entry of this.entries.values()) {
+      if (entry.status === 'completed' && fs.existsSync(entry.filePath)) {
+        totalFiles++;
+        try {
+          usedBytes += fs.statSync(entry.filePath).size;
+        } catch {
+          usedBytes += entry.totalBytes;
+        }
+        for (const sub of entry.subtitles || []) {
+          try {
+            if (fs.existsSync(sub.filePath)) {
+              usedBytes += fs.statSync(sub.filePath).size;
+            }
+          } catch {
+            // ignore
+          }
+        }
+      } else if (entry.partPath && fs.existsSync(entry.partPath)) {
+        try {
+          usedBytes += fs.statSync(entry.partPath).size;
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return { downloadDir, totalFiles, usedBytes };
+  }
+
+  async checkTranscoderHealth(): Promise<TranscoderHealth> {
+    const url = this.storage.getSettings().transcoderUrl;
+    if (!url) {
+      return { ok: false, nvenc: false, cacheBytes: 0, maxCacheBytes: 0, activeJobs: 0, error: 'Not configured' };
+    }
+    try {
+      const res = await fetch(`${url}/api/health`, { signal: AbortSignal.timeout(5000) });
+      if (!res.ok) {
+        return {
+          ok: false,
+          nvenc: false,
+          cacheBytes: 0,
+          maxCacheBytes: 0,
+          activeJobs: 0,
+          error: `HTTP ${res.status}`,
+        };
+      }
+      return (await res.json()) as TranscoderHealth;
+    } catch (err) {
+      return {
+        ok: false,
+        nvenc: false,
+        cacheBytes: 0,
+        maxCacheBytes: 0,
+        activeJobs: 0,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async startDownload(itemId: string, quality: QualityProfile): Promise<DownloadEntry> {
+    // Deduplicate active or already-completed same item + quality
+    for (const existing of this.entries.values()) {
+      if (existing.itemId === itemId && existing.quality === quality) {
+        if (existing.status === 'completed' && fs.existsSync(existing.filePath)) {
+          return existing;
+        }
+        if (existing.status === 'paused' || existing.status === 'error') {
+          existing.status = 'queued';
+          existing.error = undefined;
+          existing.updatedAt = Date.now();
+          this.retryCounts.delete(existing.id);
+          this.persistAndEmit(true);
+          this.pumpQueue();
+          return existing;
+        }
+        if (
+          existing.status === 'queued' ||
+          existing.status === 'transcoding' ||
+          existing.status === 'downloading'
+        ) {
+          return existing;
+        }
+      }
+    }
+
+    const item = await this.jellyfin.getItem(itemId);
+    const settings = this.storage.getSettings();
+    const ext = quality === 'original' ? (item.container?.split(',')[0] || 'mkv') : 'mkv';
+    const filePath = buildDownloadFilePath({
+      downloadDir: settings.downloadDir,
+      itemType: item.type,
+      title: item.name,
+      year: item.productionYear,
+      seriesName: item.seriesName,
+      seasonNumber: item.parentIndexNumber,
+      episodeNumber: item.indexNumber,
+      quality,
+      extension: ext,
+    });
+
+    const subtitle =
+      item.type === 'Episode' && item.seriesName
+        ? `${item.seriesName} · S${String(item.parentIndexNumber ?? 1).padStart(2, '0')}E${String(item.indexNumber ?? 1).padStart(2, '0')}`
+        : item.productionYear
+          ? String(item.productionYear)
+          : undefined;
+
+    const now = Date.now();
+    const entry: DownloadEntry = {
+      id: crypto.randomUUID(),
+      itemId: item.id,
+      mediaSourceId: item.mediaSourceId,
+      title: item.name,
+      subtitle,
+      itemType: item.type,
+      seriesName: item.seriesName,
+      seasonNumber: item.parentIndexNumber,
+      episodeNumber: item.indexNumber,
+      posterUrl: item.posterUrl,
+      runtimeTicks: item.runtimeTicks,
+      quality,
+      status: 'queued',
+      downloadedBytes: 0,
+      totalBytes: quality === 'original' ? (item.fileSizeBytes || 0) : 0,
+      speedBytesPerSec: 0,
+      filePath,
+      partPath: `${filePath}.part`,
+      subtitles: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    this.entries.set(entry.id, entry);
+    this.persistAndEmit(true);
+    this.pumpQueue();
+    return entry;
+  }
+
+  pause(downloadId: string): void {
+    const entry = this.entries.get(downloadId);
+    if (!entry) return;
+    this.clearRetryTimer(downloadId);
+    if (this.activeId === downloadId) {
+      entry.status = 'paused';
+      entry.speedBytesPerSec = 0;
+      entry.etaSeconds = undefined;
+      entry.updatedAt = Date.now();
+      this.abortController?.abort();
+    } else if (entry.status === 'queued' || entry.status === 'transcoding' || entry.status === 'downloading') {
+      entry.status = 'paused';
+      entry.speedBytesPerSec = 0;
+      entry.etaSeconds = undefined;
+      entry.updatedAt = Date.now();
+    }
+    this.persistAndEmit(true);
+  }
+
+  resume(downloadId: string): void {
+    const entry = this.entries.get(downloadId);
+    if (!entry) return;
+    if (entry.status === 'paused' || entry.status === 'error') {
+      this.clearRetryTimer(downloadId);
+      this.retryCounts.delete(downloadId);
+      entry.status = 'queued';
+      entry.error = undefined;
+      entry.updatedAt = Date.now();
+      this.persistAndEmit(true);
+      this.pumpQueue();
+    }
+  }
+
+  cancel(downloadId: string): void {
+    const entry = this.entries.get(downloadId);
+    if (!entry) return;
+    this.clearRetryTimer(downloadId);
+    this.retryCounts.delete(downloadId);
+    entry.status = 'cancelled';
+    if (this.activeId === downloadId) {
+      this.abortController?.abort();
+    }
+    try {
+      if (entry.partPath && fs.existsSync(entry.partPath)) {
+        fs.rmSync(entry.partPath, { force: true });
+      }
+    } catch {
+      // ignore
+    }
+    this.entries.delete(downloadId);
+    this.persistAndEmit(true);
+  }
+
+  deleteLocal(downloadId: string): void {
+    const entry = this.entries.get(downloadId);
+    if (!entry) return;
+    this.clearRetryTimer(downloadId);
+    if (this.activeId === downloadId) {
+      entry.status = 'cancelled';
+      this.abortController?.abort();
+    }
+    const paths = [entry.filePath, entry.partPath, ...(entry.subtitles || []).map((s) => s.filePath)];
+    for (const p of paths) {
+      if (!p) continue;
+      try {
+        if (fs.existsSync(p)) fs.rmSync(p, { force: true });
+      } catch {
+        // ignore
+      }
+    }
+    this.entries.delete(downloadId);
+    this.persistAndEmit(true);
+  }
+
+  shutdown(): void {
+    for (const timer of this.retryTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.retryTimers.clear();
+    if (this.abortController) {
+      this.abortController.abort();
+    }
+  }
+
+  private clearRetryTimer(downloadId: string): void {
+    const t = this.retryTimers.get(downloadId);
+    if (t) {
+      clearTimeout(t);
+      this.retryTimers.delete(downloadId);
+    }
+  }
+
+  private pumpQueue(): void {
+    if (this.pumping || this.activeId) return;
+    const next = Array.from(this.entries.values())
+      .filter((e) => e.status === 'queued')
+      .sort((a, b) => a.createdAt - b.createdAt)[0];
+    if (!next) return;
+
+    this.pumping = true;
+    this.activeId = next.id;
+    void this.processEntry(next).finally(() => {
+      this.activeId = null;
+      this.abortController = null;
+      this.pumping = false;
+      this.pumpQueue();
+    });
+  }
+
+  private isPausedOrCancelled(entry: DownloadEntry): boolean {
+    return entry.status === 'paused' || entry.status === 'cancelled';
+  }
+
+  private async processEntry(entry: DownloadEntry): Promise<void> {
+    const controller = new AbortController();
+    this.abortController = controller;
+
+    try {
+      let downloadUrl: string;
+      const headers: Record<string, string> = {
+        Authorization: this.jellyfin.buildAuthHeader(true),
+      };
+
+      if (entry.quality === 'original') {
+        downloadUrl = this.jellyfin.getDownloadUrl(entry.itemId);
+      } else {
+        const job = await this.ensureTranscodeReady(entry, controller.signal);
+        if (!job) return; // paused or cancelled during transcode
+        const transcoderUrl = this.storage.getSettings().transcoderUrl;
+        downloadUrl = `${transcoderUrl}/api/transcode/${encodeURIComponent(job.id)}/file`;
+        if (job.sizeBytes > 0) {
+          entry.totalBytes = job.sizeBytes;
+        }
+      }
+
+      if (controller.signal.aborted || this.isPausedOrCancelled(entry)) {
+        return;
+      }
+
+      await this.downloadWithRangeResume(entry, downloadUrl, headers, controller.signal);
+
+      if (controller.signal.aborted || this.isPausedOrCancelled(entry)) {
+        return;
+      }
+
+      // Fetch external text subtitles alongside the video
+      try {
+        const item = await this.jellyfin.getItem(entry.itemId);
+        entry.subtitles = await this.fetchExternalSubtitles(entry, item);
+      } catch {
+        // Non-fatal: embedded subtitles are still inside MKV
+      }
+
+      entry.status = 'completed';
+      entry.speedBytesPerSec = 0;
+      entry.etaSeconds = 0;
+      entry.completedAt = Date.now();
+      entry.updatedAt = Date.now();
+      entry.error = undefined;
+      this.retryCounts.delete(entry.id);
+      this.persistAndEmit(true);
+    } catch (err) {
+      if (entry.status === 'paused' || entry.status === 'cancelled' || controller.signal.aborted) {
+        entry.speedBytesPerSec = 0;
+        entry.etaSeconds = undefined;
+        this.persistAndEmit(true);
+        return;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      const attempt = (this.retryCounts.get(entry.id) || 0) + 1;
+      if (attempt <= MAX_RETRIES) {
+        this.retryCounts.set(entry.id, attempt);
+        const delayMs = Math.min(30_000, 2000 * Math.pow(2, attempt - 1));
+        entry.status = 'error';
+        entry.speedBytesPerSec = 0;
+        entry.etaSeconds = undefined;
+        entry.error = `Connection interrupted (${message}). Retrying in ${Math.round(delayMs / 1000)}s…`;
+        entry.updatedAt = Date.now();
+        this.persistAndEmit(true);
+
+        const timer = setTimeout(() => {
+          this.retryTimers.delete(entry.id);
+          const current = this.entries.get(entry.id);
+          if (current && current.status === 'error') {
+            current.status = 'queued';
+            current.updatedAt = Date.now();
+            this.persistAndEmit(true);
+            this.pumpQueue();
+          }
+        }, delayMs);
+        this.retryTimers.set(entry.id, timer);
+      } else {
+        entry.status = 'error';
+        entry.speedBytesPerSec = 0;
+        entry.etaSeconds = undefined;
+        entry.error = message;
+        entry.updatedAt = Date.now();
+        this.persistAndEmit(true);
+      }
+    }
+  }
+
+  private async ensureTranscodeReady(
+    entry: DownloadEntry,
+    signal: AbortSignal,
+  ): Promise<TranscodeJobResponse | null> {
+    const transcoderUrl = this.storage.getSettings().transcoderUrl;
+    if (!transcoderUrl) {
+      throw new Error('Transcoder service URL is not configured in Settings');
+    }
+
+    entry.status = 'transcoding';
+    entry.updatedAt = Date.now();
+    this.persistAndEmit(true);
+
+    const authHeaders = {
+      Authorization: this.jellyfin.buildAuthHeader(true),
+      'Content-Type': 'application/json',
+    };
+
+    let jobId = entry.transcodeJobId;
+    if (!jobId) {
+      const createRes = await fetch(`${transcoderUrl}/api/transcode`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ itemId: entry.itemId, profile: entry.quality }),
+        signal,
+      });
+      if (!createRes.ok) {
+        const text = await createRes.text().catch(() => '');
+        throw new Error(`Transcoder error (${createRes.status}): ${text.slice(0, 160)}`);
+      }
+      const created = (await createRes.json()) as TranscodeJobResponse;
+      jobId = created.id;
+      entry.transcodeJobId = jobId;
+      entry.transcodeProgress = created.progress;
+      entry.transcodeSpeed = created.speed;
+      entry.transcodeEtaSeconds = created.etaSeconds;
+      this.persistAndEmit(true);
+      if (created.status === 'ready') return created;
+    }
+
+    while (!signal.aborted) {
+      const statusRes = await fetch(`${transcoderUrl}/api/transcode/${encodeURIComponent(jobId)}`, {
+        headers: { Authorization: this.jellyfin.buildAuthHeader(true) },
+        signal,
+      });
+      if (statusRes.status === 404) {
+        // Job was evicted or server restarted; re-create once
+        entry.transcodeJobId = undefined;
+        return this.ensureTranscodeReady(entry, signal);
+      }
+      if (!statusRes.ok) {
+        throw new Error(`Transcode status check failed (HTTP ${statusRes.status})`);
+      }
+      const job = (await statusRes.json()) as TranscodeJobResponse;
+      entry.transcodeProgress = job.progress;
+      entry.transcodeSpeed = job.speed;
+      entry.transcodeEtaSeconds = job.etaSeconds;
+      entry.updatedAt = Date.now();
+      this.persistAndEmit(false);
+
+      if (job.status === 'ready') {
+        entry.transcodeProgress = 1;
+        this.persistAndEmit(true);
+        return job;
+      }
+      if (job.status === 'error' || job.status === 'cancelled') {
+        entry.transcodeJobId = undefined;
+        throw new Error(job.error || `Server transcode ${job.status}`);
+      }
+
+      await new Promise<void>((resolve, reject) => {
+        const t = setTimeout(resolve, 1200);
+        signal.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(t);
+            reject(new Error('Aborted'));
+          },
+          { once: true },
+        );
+      });
+    }
+    return null;
+  }
+
+  private async downloadWithRangeResume(
+    entry: DownloadEntry,
+    url: string,
+    baseHeaders: Record<string, string>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    fs.mkdirSync(path.dirname(entry.filePath), { recursive: true });
+
+    let existingBytes = 0;
+    if (fs.existsSync(entry.partPath)) {
+      existingBytes = fs.statSync(entry.partPath).size;
+    }
+    entry.downloadedBytes = existingBytes;
+    entry.status = 'downloading';
+    entry.updatedAt = Date.now();
+    this.persistAndEmit(true);
+
+    const headers: Record<string, string> = { ...baseHeaders };
+    if (existingBytes > 0) {
+      headers.Range = `bytes=${existingBytes}-`;
+    }
+
+    const res = await fetch(url, { headers, signal });
+    const strategy = resolveResumeStrategy({
+      existingBytes,
+      statusCode: res.status,
+      contentRange: res.headers.get('content-range'),
+      contentLength: res.headers.get('content-length'),
+    });
+
+    if (strategy.mode === 'error') {
+      throw new Error(strategy.error || `Download failed (HTTP ${res.status})`);
+    }
+
+    if (strategy.mode === 'already-complete') {
+      entry.downloadedBytes = strategy.totalBytes;
+      entry.totalBytes = strategy.totalBytes;
+      fs.renameSync(entry.partPath, entry.filePath);
+      return;
+    }
+
+    if (strategy.totalBytes > 0) {
+      entry.totalBytes = strategy.totalBytes;
+    }
+
+    const writeMode = strategy.mode === 'append' ? 'a' : 'w';
+    if (writeMode === 'w') {
+      existingBytes = 0;
+      entry.downloadedBytes = 0;
+    }
+
+    if (!res.body) {
+      throw new Error('Empty response body from server');
+    }
+
+    const writer = fs.createWriteStream(entry.partPath, { flags: writeMode });
+    const tracker = new SpeedTracker(0.3);
+    tracker.reset(existingBytes, Date.now());
+
+    const reader = res.body.getReader();
+    let written = existingBytes;
+    let lastSampleMs = Date.now();
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          const ok = writer.write(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+          if (!ok) {
+            await new Promise<void>((resolve) => writer.once('drain', resolve));
+          }
+          written += value.byteLength;
+          entry.downloadedBytes = written;
+
+          const now = Date.now();
+          if (now - lastSampleMs >= 400) {
+            const metrics = tracker.sample(written, entry.totalBytes, now);
+            entry.speedBytesPerSec = metrics.speedBytesPerSec;
+            entry.etaSeconds = metrics.etaSeconds;
+            entry.updatedAt = now;
+            lastSampleMs = now;
+            this.persistAndEmit(false);
+          }
+        }
+      }
+    } finally {
+      reader.releaseLock();
+      await new Promise<void>((resolve, reject) => {
+        writer.end((err?: Error | null) => (err ? reject(err) : resolve()));
+      });
+    }
+
+    if (signal.aborted) return;
+
+    const finalStat = fs.statSync(entry.partPath);
+    if (entry.totalBytes > 0 && finalStat.size < entry.totalBytes) {
+      throw new Error(`Incomplete download (${finalStat.size}/${entry.totalBytes} bytes)`);
+    }
+
+    entry.downloadedBytes = finalStat.size;
+    if (entry.totalBytes <= 0) {
+      entry.totalBytes = finalStat.size;
+    }
+    fs.renameSync(entry.partPath, entry.filePath);
+  }
+
+  private async fetchExternalSubtitles(
+    entry: DownloadEntry,
+    item: MediaItem,
+  ): Promise<DownloadedSubtitle[]> {
+    const mediaSourceId = item.mediaSourceId || entry.mediaSourceId;
+    if (!mediaSourceId || !item.streams) return [];
+
+    const externalSubs = item.streams.filter(
+      (s) => s.type === 'Subtitle' && s.isExternal && s.isTextSubtitleStream !== false,
+    );
+    if (externalSubs.length === 0) return [];
+
+    const parsed = path.parse(entry.filePath);
+    const saved: DownloadedSubtitle[] = [];
+
+    for (const sub of externalSubs) {
+      try {
+        const ext = this.jellyfin.subtitleExtensionForCodec(sub.codec);
+        const langTag = sanitizeFilename(sub.language || `track${sub.index}`, `sub${sub.index}`);
+        const subPath = path.join(parsed.dir, `${parsed.name}.${langTag}.${sub.index}.${ext}`);
+        const url = this.jellyfin.getSubtitleDownloadUrl(item.id, mediaSourceId, sub);
+        const res = await fetch(url, {
+          headers: { Authorization: this.jellyfin.buildAuthHeader(true) },
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (!res.ok) continue;
+        const buf = Buffer.from(await res.arrayBuffer());
+        fs.writeFileSync(subPath, buf);
+        saved.push({
+          language: sub.language || 'und',
+          title: sub.displayTitle || sub.title || sub.language || `Subtitle ${sub.index}`,
+          codec: ext,
+          filePath: subPath,
+        });
+      } catch {
+        // skip individual failed subtitle
+      }
+    }
+    return saved;
+  }
+
+  private persist(): void {
+    this.storage.saveDownloads(this.list());
+  }
+
+  private persistAndEmit(force: boolean): void {
+    const now = Date.now();
+    if (!force && now - this.lastEmitMs < 350) return;
+    this.lastEmitMs = now;
+    this.persist();
+    this.emit('updated', this.list());
+  }
+}

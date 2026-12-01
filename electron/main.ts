@@ -1,0 +1,470 @@
+import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } from 'electron';
+import { autoUpdater } from 'electron-updater';
+import fs from 'node:fs';
+import path from 'node:path';
+import type {
+  AppSettings,
+  AuthSession,
+  DownloadEntry,
+  PlayerState,
+  QualityProfile,
+  SyncPlayState,
+  UpdateState,
+} from '../shared/types';
+import { DownloadManager } from './downloader';
+import { JellyfinClient } from './jellyfin';
+import { MpvController } from './mpv';
+import { SeerrClient } from './seerr';
+import { AppStorage } from './storage';
+import { SyncPlayManager } from './syncplay';
+
+let mainWindow: BrowserWindow | null = null;
+let storage: AppStorage;
+let jellyfin: JellyfinClient;
+let seerr: SeerrClient;
+let downloads: DownloadManager;
+let mpv: MpvController;
+let syncPlay: SyncPlayManager;
+
+let currentSession: AuthSession | null = null;
+let updateState: UpdateState = { status: 'idle' };
+
+function sendToRenderer(channel: string, payload: unknown): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, payload);
+  }
+}
+
+function setUpdateState(next: UpdateState): void {
+  updateState = next;
+  sendToRenderer('updates:state', updateState);
+}
+
+function setupAutoUpdater(): void {
+  autoUpdater.autoDownload = true;
+  autoUpdater.autoInstallOnAppQuit = true;
+
+  autoUpdater.on('checking-for-update', () => {
+    setUpdateState({ status: 'checking' });
+  });
+  autoUpdater.on('update-available', (info) => {
+    setUpdateState({ status: 'available', version: info.version });
+  });
+  autoUpdater.on('update-not-available', (info) => {
+    setUpdateState({ status: 'not-available', version: info.version });
+  });
+  autoUpdater.on('download-progress', (p) => {
+    setUpdateState({ status: 'downloading', progress: Math.round(p.percent) });
+  });
+  autoUpdater.on('update-downloaded', (info) => {
+    setUpdateState({ status: 'downloaded', version: info.version, progress: 100 });
+  });
+  autoUpdater.on('error', (err) => {
+    setUpdateState({ status: 'error', message: err?.message || 'Update check failed' });
+  });
+
+  if (app.isPackaged) {
+    setTimeout(() => {
+      void autoUpdater.checkForUpdates().catch(() => {});
+    }, 6000);
+  }
+}
+
+async function restoreSession(): Promise<AuthSession | null> {
+  const settings = storage.getSettings();
+  const secrets = storage.getSecrets();
+
+  // Ephemeral test token override for automated headless E2E verification
+  if (process.env.WT_TEST_TOKEN && process.env.WT_TEST_SERVER_URL) {
+    jellyfin.configure({
+      serverUrl: process.env.WT_TEST_SERVER_URL,
+      deviceId: secrets.deviceId,
+      accessToken: process.env.WT_TEST_TOKEN,
+    });
+    const me = await jellyfin.getMe();
+    seerr.configure({ baseUrl: settings.seerrUrl });
+    currentSession = {
+      serverUrl: process.env.WT_TEST_SERVER_URL,
+      seerrUrl: settings.seerrUrl,
+      transcoderUrl: settings.transcoderUrl,
+      userId: me.userId,
+      username: me.username,
+      serverName: me.serverName,
+      seerrConnected: false,
+      canDownload: me.canDownload,
+    };
+    syncPlay.start();
+    downloads.resumePendingOnStartup();
+    return currentSession;
+  }
+
+  if (!secrets.jellyfinToken) {
+    return null;
+  }
+
+  jellyfin.configure({
+    serverUrl: settings.jellyfinUrl,
+    deviceId: secrets.deviceId,
+    accessToken: secrets.jellyfinToken,
+    userId: secrets.userId,
+  });
+  seerr.configure({
+    baseUrl: settings.seerrUrl,
+    sessionCookie: secrets.seerrCookie,
+  });
+
+  try {
+    const me = await jellyfin.getMe();
+    const seerrOk = await seerr.checkSession();
+    currentSession = {
+      serverUrl: settings.jellyfinUrl,
+      seerrUrl: settings.seerrUrl,
+      transcoderUrl: settings.transcoderUrl,
+      userId: me.userId,
+      username: me.username,
+      serverName: me.serverName,
+      seerrConnected: seerrOk,
+      canDownload: me.canDownload,
+    };
+    syncPlay.start();
+    downloads.resumePendingOnStartup();
+    return currentSession;
+  } catch {
+    return null;
+  }
+}
+
+function registerIpcHandlers(): void {
+  ipcMain.handle('auth:getSession', async () => {
+    if (currentSession) return currentSession;
+    return restoreSession();
+  });
+
+  ipcMain.handle(
+    'auth:login',
+    async (
+      _evt,
+      payload: {
+        jellyfinUrl: string;
+        seerrUrl: string;
+        transcoderUrl: string;
+        username: string;
+        password: string;
+      },
+    ) => {
+      const updatedSettings = storage.updateSettings({
+        jellyfinUrl: payload.jellyfinUrl,
+        seerrUrl: payload.seerrUrl,
+        transcoderUrl: payload.transcoderUrl,
+      });
+      const secrets = storage.getSecrets();
+
+      jellyfin.configure({
+        serverUrl: updatedSettings.jellyfinUrl,
+        deviceId: secrets.deviceId,
+      });
+      const jfAuth = await jellyfin.authenticateByName(payload.username.trim(), payload.password);
+
+      seerr.configure({ baseUrl: updatedSettings.seerrUrl });
+      let seerrConnected = false;
+      let seerrCookie: string | undefined;
+      try {
+        const seerrRes = await seerr.loginWithJellyfin(payload.username.trim(), payload.password);
+        seerrConnected = seerrRes.ok;
+        seerrCookie = seerrRes.cookie;
+      } catch {
+        seerrConnected = false;
+      }
+
+      // Persist tokens/cookies ONLY (encrypted via safeStorage); never store password
+      storage.saveSecrets({
+        deviceId: secrets.deviceId,
+        jellyfinToken: jfAuth.accessToken,
+        userId: jfAuth.userId,
+        username: jfAuth.username,
+        serverName: jfAuth.serverName,
+        seerrCookie,
+      });
+
+      currentSession = {
+        serverUrl: updatedSettings.jellyfinUrl,
+        seerrUrl: updatedSettings.seerrUrl,
+        transcoderUrl: updatedSettings.transcoderUrl,
+        userId: jfAuth.userId,
+        username: jfAuth.username,
+        serverName: jfAuth.serverName,
+        seerrConnected,
+        canDownload: jfAuth.canDownload,
+      };
+
+      syncPlay.start();
+      downloads.resumePendingOnStartup();
+      return currentSession;
+    },
+  );
+
+  ipcMain.handle('auth:logout', async () => {
+    await syncPlay.stop();
+    storage.clearAuthSecrets();
+    currentSession = null;
+  });
+
+  ipcMain.handle('settings:get', () => storage.getSettings());
+  ipcMain.handle('settings:update', (_evt, patch: Partial<AppSettings>) => {
+    const next = storage.updateSettings(patch);
+    if (patch.seerrUrl) {
+      seerr.configure({ baseUrl: next.seerrUrl, sessionCookie: seerr.getSessionCookie() });
+    }
+    return next;
+  });
+  ipcMain.handle('settings:pickDownloadDir', async () => {
+    if (!mainWindow) return null;
+    const res = await dialog.showOpenDialog(mainWindow, {
+      properties: ['openDirectory', 'createDirectory'],
+      defaultPath: storage.getSettings().downloadDir,
+    });
+    if (res.canceled || !res.filePaths[0]) return null;
+    storage.updateSettings({ downloadDir: res.filePaths[0] });
+    return res.filePaths[0];
+  });
+  ipcMain.handle('settings:checkHealth', async () => {
+    const [jfOk, seerrOk, transcoder] = await Promise.all([
+      jellyfin
+        .getPublicInfo()
+        .then(() => true)
+        .catch(() => false),
+      seerr.checkSession(),
+      downloads.checkTranscoderHealth(),
+    ]);
+    return {
+      jellyfin: jfOk,
+      seerr: seerrOk,
+      transcoder,
+      mpv: mpv.refreshBinary(),
+    };
+  });
+
+  // Library
+  ipcMain.handle('library:getHome', () => jellyfin.getHomeData());
+  ipcMain.handle('library:getItem', (_evt, itemId: string) => jellyfin.getItem(itemId));
+  ipcMain.handle('library:getSeasons', (_evt, seriesId: string) => jellyfin.getSeasons(seriesId));
+  ipcMain.handle('library:getEpisodes', (_evt, seriesId: string, seasonId?: string) =>
+    jellyfin.getEpisodes(seriesId, seasonId),
+  );
+  ipcMain.handle('library:search', (_evt, query: string) => jellyfin.searchItems(query));
+
+  // Seerr
+  ipcMain.handle('seerr:getDiscover', () => seerr.getDiscover());
+  ipcMain.handle('seerr:search', (_evt, query: string) => seerr.search(query));
+  ipcMain.handle('seerr:getDetail', (_evt, mediaType: 'movie' | 'tv', id: number) =>
+    seerr.getDetail(mediaType, id),
+  );
+  ipcMain.handle(
+    'seerr:createRequest',
+    (_evt, payload: { mediaType: 'movie' | 'tv'; mediaId: number; seasons?: number[] | 'all' }) =>
+      seerr.createRequest(payload),
+  );
+  ipcMain.handle('seerr:getRequests', () => seerr.getRequests());
+
+  // Downloads
+  ipcMain.handle('downloads:list', () => downloads.list());
+  ipcMain.handle('downloads:getDiskUsage', () => downloads.getDiskUsage());
+  ipcMain.handle(
+    'downloads:start',
+    (_evt, payload: { itemId: string; quality: QualityProfile }) =>
+      downloads.startDownload(payload.itemId, payload.quality),
+  );
+  ipcMain.handle('downloads:pause', (_evt, downloadId: string) => downloads.pause(downloadId));
+  ipcMain.handle('downloads:resume', (_evt, downloadId: string) => downloads.resume(downloadId));
+  ipcMain.handle('downloads:cancel', (_evt, downloadId: string) => downloads.cancel(downloadId));
+  ipcMain.handle('downloads:deleteLocal', (_evt, downloadId: string) =>
+    downloads.deleteLocal(downloadId),
+  );
+  ipcMain.handle('downloads:openFolder', async (_evt, downloadId?: string) => {
+    if (downloadId) {
+      const entry = downloads.list().find((e) => e.id === downloadId);
+      if (entry?.filePath && fs.existsSync(entry.filePath)) {
+        shell.showItemInFolder(entry.filePath);
+        return;
+      }
+    }
+    const dir = storage.getSettings().downloadDir;
+    fs.mkdirSync(dir, { recursive: true });
+    await shell.openPath(dir);
+  });
+
+  // Player
+  ipcMain.handle('player:getState', () => mpv.getState());
+  ipcMain.handle(
+    'player:playSolo',
+    (_evt, payload: { itemId: string; allowStreamFallback?: boolean }) =>
+      syncPlay.playSolo(payload.itemId, payload.allowStreamFallback),
+  );
+  ipcMain.handle('player:togglePause', async () => {
+    const p = mpv.getState();
+    if (syncPlay.getState().inGroup) {
+      if (p.paused) await syncPlay.unpause();
+      else await syncPlay.pause();
+    } else {
+      await mpv.setPause(!p.paused, false);
+    }
+  });
+  ipcMain.handle('player:seek', (_evt, positionSec: number) => syncPlay.seek(positionSec));
+  ipcMain.handle('player:setAudioTrack', (_evt, trackId: number) => mpv.setAudioTrack(trackId));
+  ipcMain.handle('player:setSubTrack', (_evt, trackId: number | 'no') => mpv.setSubTrack(trackId));
+  ipcMain.handle('player:stop', async () => {
+    if (syncPlay.getState().inGroup) {
+      await syncPlay.leaveGroup();
+    }
+    await mpv.stop();
+  });
+
+  // SyncPlay
+  ipcMain.handle('syncPlay:getState', () => syncPlay.getState());
+  ipcMain.handle('syncPlay:refreshGroups', () => syncPlay.refreshGroups());
+  ipcMain.handle(
+    'syncPlay:watchTogether',
+    (_evt, payload: { itemId: string; allowStreamFallback?: boolean; groupId?: string }) =>
+      syncPlay.watchTogether(payload),
+  );
+  ipcMain.handle(
+    'syncPlay:joinGroup',
+    (_evt, payload: { groupId: string; allowStreamFallback?: boolean }) =>
+      syncPlay.joinGroup(payload.groupId, payload.allowStreamFallback),
+  );
+  ipcMain.handle('syncPlay:confirmStreamFallback', (_evt, itemId: string) =>
+    syncPlay.confirmStreamFallback(itemId),
+  );
+  ipcMain.handle('syncPlay:dismissMissingDownloadPrompt', () =>
+    syncPlay.dismissMissingDownloadPrompt(),
+  );
+  ipcMain.handle('syncPlay:leaveGroup', () => syncPlay.leaveGroup());
+  ipcMain.handle('syncPlay:pause', () => syncPlay.pause());
+  ipcMain.handle('syncPlay:unpause', () => syncPlay.unpause());
+  ipcMain.handle('syncPlay:seek', (_evt, positionSec: number) => syncPlay.seek(positionSec));
+
+  // Auto-updater
+  ipcMain.handle('updates:getState', () => updateState);
+  ipcMain.handle('updates:check', async () => {
+    if (!app.isPackaged) {
+      setUpdateState({
+        status: 'not-available',
+        version: app.getVersion(),
+        message: 'Running development build',
+      });
+      return updateState;
+    }
+    try {
+      await autoUpdater.checkForUpdates();
+    } catch (err) {
+      setUpdateState({
+        status: 'error',
+        message: err instanceof Error ? err.message : 'Update check failed',
+      });
+    }
+    return updateState;
+  });
+  ipcMain.handle('updates:installNow', () => {
+    autoUpdater.quitAndInstall();
+  });
+}
+
+function createWindow(): void {
+  const iconPath = path.join(__dirname, '..', '..', 'build', 'icon.png');
+  mainWindow = new BrowserWindow({
+    width: 1280,
+    height: 820,
+    minWidth: 960,
+    minHeight: 640,
+    backgroundColor: '#000000',
+    show: process.env.WT_HEADLESS !== '1',
+    title: 'Watch Together',
+    icon: fs.existsSync(iconPath) ? iconPath : undefined,
+    titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (url.startsWith('http://') || url.startsWith('https://')) {
+      void shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
+  const devUrl = process.env.VITE_DEV_SERVER_URL;
+  if (devUrl) {
+    void mainWindow.loadURL(devUrl);
+  } else {
+    const indexHtml = path.join(__dirname, '..', '..', 'dist', 'index.html');
+    void mainWindow.loadFile(indexHtml);
+  }
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+}
+
+const gotLock = process.env.WT_ALLOW_MULTI_INSTANCE === '1' ? true : app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  });
+
+  void app.whenReady().then(() => {
+    const userDataDir = process.env.WT_USER_DATA_DIR || app.getPath('userData');
+    storage = new AppStorage(userDataDir, safeStorage);
+    jellyfin = new JellyfinClient();
+    seerr = new SeerrClient();
+    downloads = new DownloadManager(storage, jellyfin);
+    mpv = new MpvController(process.resourcesPath);
+    syncPlay = new SyncPlayManager(jellyfin, mpv, downloads, storage);
+
+    downloads.on('updated', (entries: DownloadEntry[]) => {
+      sendToRenderer('downloads:updated', entries);
+    });
+    mpv.on('state', (state: PlayerState) => {
+      sendToRenderer('player:state', state);
+    });
+    syncPlay.on('state', (state: SyncPlayState) => {
+      sendToRenderer('syncPlay:state', state);
+    });
+
+    registerIpcHandlers();
+    setupAutoUpdater();
+    createWindow();
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        createWindow();
+      }
+    });
+  });
+
+  let quitting = false;
+  app.on('before-quit', (e) => {
+    if (quitting) return;
+    quitting = true;
+    e.preventDefault();
+    downloads?.shutdown();
+    void (syncPlay ? syncPlay.stop() : Promise.resolve()).finally(() => {
+      app.exit(0);
+    });
+  });
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') {
+      app.quit();
+    }
+  });
+}

@@ -1,0 +1,747 @@
+import { EventEmitter } from 'node:events';
+import os from 'node:os';
+import WebSocket from 'ws';
+import type { SyncPlayServerCommand } from '../shared/syncplay-engine';
+import type {
+  HomeData,
+  MediaItem,
+  MediaStreamInfo,
+  SyncPlayGroupInfo,
+  SyncPlayGroupState,
+  SyncPlayQueueItem,
+} from '../shared/types';
+
+export interface JellyfinAuthResult {
+  accessToken: string;
+  userId: string;
+  username: string;
+  serverName: string;
+  canDownload: boolean;
+}
+
+export interface JellyfinGroupUpdateEvent {
+  GroupId: string;
+  Type:
+    | 'UserJoined'
+    | 'UserLeft'
+    | 'GroupJoined'
+    | 'GroupLeft'
+    | 'StateUpdate'
+    | 'PlayQueue'
+    | 'NotInGroup'
+    | 'GroupDoesNotExist'
+    | 'LibraryAccessDenied'
+    | string;
+  Data: unknown;
+}
+
+export interface JellyfinPlayQueueUpdate {
+  Reason: string;
+  LastUpdate: string;
+  Playlist: SyncPlayQueueItem[];
+  PlayingItemIndex: number;
+  StartPositionTicks: number;
+  IsPlaying: boolean;
+  ShuffleMode: string;
+  RepeatMode: string;
+}
+
+export interface JellyfinGroupStateUpdate {
+  State: SyncPlayGroupState;
+  Reason: string;
+}
+
+export interface JellyfinRawGroupInfo {
+  GroupId: string;
+  GroupName: string;
+  State: SyncPlayGroupState;
+  Participants: string[];
+  LastUpdatedAt: string;
+}
+
+interface RawMediaStream {
+  Index: number;
+  Type: string;
+  Codec?: string;
+  Language?: string;
+  DisplayTitle?: string;
+  Title?: string;
+  IsDefault?: boolean;
+  IsExternal?: boolean;
+  DeliveryUrl?: string;
+  IsTextSubtitleStream?: boolean;
+  Width?: number;
+  Height?: number;
+}
+
+interface RawMediaSource {
+  Id?: string;
+  Size?: number;
+  Container?: string;
+  RunTimeTicks?: number;
+  MediaStreams?: RawMediaStream[];
+}
+
+interface RawBaseItem {
+  Id: string;
+  Name: string;
+  Type: string;
+  Overview?: string;
+  ProductionYear?: number;
+  CommunityRating?: number;
+  OfficialRating?: string;
+  RunTimeTicks?: number;
+  SeriesId?: string;
+  SeriesName?: string;
+  SeasonId?: string;
+  SeasonName?: string;
+  ParentIndexNumber?: number;
+  IndexNumber?: number;
+  ImageTags?: Record<string, string>;
+  BackdropImageTags?: string[];
+  ParentBackdropItemId?: string;
+  ParentBackdropImageTags?: string[];
+  SeriesPrimaryImageTag?: string;
+  Genres?: string[];
+  UserData?: {
+    PlaybackPositionTicks?: number;
+    Played?: boolean;
+    PlayedPercentage?: number;
+  };
+  MediaSources?: RawMediaSource[];
+}
+
+const APP_CLIENT_NAME = 'Watch Together';
+const APP_VERSION = '0.1.0';
+
+export class JellyfinClient extends EventEmitter {
+  private serverUrl = '';
+  private accessToken = '';
+  private userId = '';
+  private deviceId = '';
+  private deviceName = os.hostname() || 'Desktop';
+
+  private ws: WebSocket | null = null;
+  private keepAliveTimer: NodeJS.Timeout | null = null;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private reconnectAttempt = 0;
+  private shouldReconnect = false;
+  public wsConnected = false;
+
+  configure(opts: {
+    serverUrl: string;
+    deviceId: string;
+    accessToken?: string;
+    userId?: string;
+  }): void {
+    this.serverUrl = opts.serverUrl.replace(/\/+$/, '');
+    this.deviceId = opts.deviceId;
+    this.accessToken = opts.accessToken || '';
+    this.userId = opts.userId || '';
+  }
+
+  getServerUrl(): string {
+    return this.serverUrl;
+  }
+
+  getAccessToken(): string {
+    return this.accessToken;
+  }
+
+  getUserId(): string {
+    return this.userId;
+  }
+
+  getDeviceId(): string {
+    return this.deviceId;
+  }
+
+  buildAuthHeader(includeToken = true): string {
+    const safeDevice = this.deviceName.replace(/"/g, '');
+    const parts = [
+      `Client="${APP_CLIENT_NAME}"`,
+      `Device="${safeDevice}"`,
+      `DeviceId="${this.deviceId}"`,
+      `Version="${APP_VERSION}"`,
+    ];
+    if (includeToken && this.accessToken) {
+      parts.push(`Token="${this.accessToken}"`);
+    }
+    return `MediaBrowser ${parts.join(', ')}`;
+  }
+
+  private async request<T>(
+    endpoint: string,
+    init: RequestInit = {},
+    opts: { includeToken?: boolean; timeoutMs?: number; expectVoid?: boolean } = {},
+  ): Promise<T> {
+    if (!this.serverUrl) {
+      throw new Error('Jellyfin server URL is not configured');
+    }
+    const headers: Record<string, string> = {
+      Authorization: this.buildAuthHeader(opts.includeToken !== false),
+      Accept: 'application/json',
+      ...(init.headers as Record<string, string> | undefined),
+    };
+    if (init.body && !headers['Content-Type']) {
+      headers['Content-Type'] = 'application/json';
+    }
+
+    const res = await fetch(`${this.serverUrl}${endpoint}`, {
+      ...init,
+      headers,
+      signal: AbortSignal.timeout(opts.timeoutMs ?? 15_000),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`Jellyfin HTTP ${res.status} on ${endpoint}: ${errText.slice(0, 200)}`);
+    }
+
+    if (opts.expectVoid || res.status === 204) {
+      return undefined as T;
+    }
+    const text = await res.text();
+    if (!text) return undefined as T;
+    return JSON.parse(text) as T;
+  }
+
+  async getPublicInfo(): Promise<{ ServerName: string; Version: string; Id: string }> {
+    return this.request('/System/Info/Public', { method: 'GET' }, { includeToken: false, timeoutMs: 8000 });
+  }
+
+  async authenticateByName(username: string, password: string): Promise<JellyfinAuthResult> {
+    const info = await this.getPublicInfo().catch(() => ({ ServerName: 'Jellyfin', Version: '', Id: '' }));
+    const data = await this.request<{
+      AccessToken: string;
+      User: { Id: string; Name: string; Policy?: { EnableContentDownloading?: boolean } };
+    }>(
+      '/Users/AuthenticateByName',
+      {
+        method: 'POST',
+        body: JSON.stringify({ Username: username, Pw: password }),
+      },
+      { includeToken: false },
+    );
+
+    this.accessToken = data.AccessToken;
+    this.userId = data.User.Id;
+
+    return {
+      accessToken: data.AccessToken,
+      userId: data.User.Id,
+      username: data.User.Name,
+      serverName: info.ServerName || 'Jellyfin',
+      canDownload: data.User.Policy?.EnableContentDownloading !== false,
+    };
+  }
+
+  async getMe(): Promise<{ userId: string; username: string; canDownload: boolean; serverName: string }> {
+    const [me, info] = await Promise.all([
+      this.request<{ Id: string; Name: string; Policy?: { EnableContentDownloading?: boolean } }>('/Users/Me'),
+      this.getPublicInfo().catch(() => ({ ServerName: 'Jellyfin', Version: '', Id: '' })),
+    ]);
+    this.userId = me.Id;
+    return {
+      userId: me.Id,
+      username: me.Name,
+      canDownload: me.Policy?.EnableContentDownloading !== false,
+      serverName: info.ServerName || 'Jellyfin',
+    };
+  }
+
+  async getHomeData(): Promise<HomeData> {
+    const uid = encodeURIComponent(this.userId);
+    const [resumeRes, latestRes, moviesRes, showsRes] = await Promise.all([
+      this.request<{ Items: RawBaseItem[] }>(
+        `/Users/${uid}/Items/Resume?Limit=16&Recursive=true&MediaTypes=Video&Fields=Overview,MediaSources,Genres`,
+      ),
+      this.request<RawBaseItem[]>(
+        `/Users/${uid}/Items/Latest?Limit=20&Fields=Overview,MediaSources,Genres&IncludeItemTypes=Movie,Series,Episode`,
+      ),
+      this.request<{ Items: RawBaseItem[] }>(
+        `/Users/${uid}/Items?Recursive=true&IncludeItemTypes=Movie&SortBy=DateCreated,SortName&SortOrder=Descending&Limit=80&Fields=Overview,MediaSources,Genres`,
+      ),
+      this.request<{ Items: RawBaseItem[] }>(
+        `/Users/${uid}/Items?Recursive=true&IncludeItemTypes=Series&SortBy=DateCreated,SortName&SortOrder=Descending&Limit=80&Fields=Overview,Genres`,
+      ),
+    ]);
+
+    return {
+      continueWatching: (resumeRes.Items || []).map((i) => this.mapItem(i)),
+      recentlyAdded: (latestRes || []).map((i) => this.mapItem(i)),
+      movies: (moviesRes.Items || []).map((i) => this.mapItem(i)),
+      shows: (showsRes.Items || []).map((i) => this.mapItem(i)),
+    };
+  }
+
+  async getItem(itemId: string): Promise<MediaItem> {
+    const uid = encodeURIComponent(this.userId);
+    const raw = await this.request<RawBaseItem>(
+      `/Users/${uid}/Items/${encodeURIComponent(itemId)}?Fields=Overview,MediaSources,Genres`,
+    );
+    return this.mapItem(raw);
+  }
+
+  async getSeasons(seriesId: string): Promise<MediaItem[]> {
+    const uid = encodeURIComponent(this.userId);
+    const res = await this.request<{ Items: RawBaseItem[] }>(
+      `/Shows/${encodeURIComponent(seriesId)}/Seasons?UserId=${uid}&Fields=Overview`,
+    );
+    return (res.Items || []).map((i) => this.mapItem(i));
+  }
+
+  async getEpisodes(seriesId: string, seasonId?: string): Promise<MediaItem[]> {
+    const uid = encodeURIComponent(this.userId);
+    const seasonParam = seasonId ? `&SeasonId=${encodeURIComponent(seasonId)}` : '';
+    const res = await this.request<{ Items: RawBaseItem[] }>(
+      `/Shows/${encodeURIComponent(seriesId)}/Episodes?UserId=${uid}${seasonParam}&Fields=Overview,MediaSources`,
+    );
+    return (res.Items || []).map((i) => this.mapItem(i));
+  }
+
+  async searchItems(query: string): Promise<MediaItem[]> {
+    const uid = encodeURIComponent(this.userId);
+    const res = await this.request<{ Items: RawBaseItem[] }>(
+      `/Users/${uid}/Items?Recursive=true&IncludeItemTypes=Movie,Series,Episode&SearchTerm=${encodeURIComponent(query)}&Limit=30&Fields=Overview,MediaSources,Genres`,
+    );
+    return (res.Items || []).map((i) => this.mapItem(i));
+  }
+
+  getDownloadUrl(itemId: string): string {
+    return `${this.serverUrl}/Items/${encodeURIComponent(itemId)}/Download`;
+  }
+
+  getStreamUrl(itemId: string, mediaSourceId?: string): string {
+    const qs = new URLSearchParams({
+      Static: 'true',
+      api_key: this.accessToken,
+    });
+    if (mediaSourceId) qs.set('MediaSourceId', mediaSourceId);
+    return `${this.serverUrl}/Videos/${encodeURIComponent(itemId)}/stream?${qs.toString()}`;
+  }
+
+  getSubtitleDownloadUrl(itemId: string, mediaSourceId: string, stream: MediaStreamInfo): string {
+    if (stream.deliveryUrl) {
+      if (stream.deliveryUrl.startsWith('http')) return stream.deliveryUrl;
+      return `${this.serverUrl}${stream.deliveryUrl}`;
+    }
+    const ext = this.subtitleExtensionForCodec(stream.codec);
+    return `${this.serverUrl}/Videos/${encodeURIComponent(itemId)}/${encodeURIComponent(mediaSourceId)}/Subtitles/${stream.index}/Stream.${ext}`;
+  }
+
+  subtitleExtensionForCodec(codec?: string): string {
+    const c = (codec || 'srt').toLowerCase();
+    if (c === 'subrip' || c === 'srt') return 'srt';
+    if (c === 'ass' || c === 'ssa') return c;
+    if (c === 'webvtt' || c === 'vtt') return 'vtt';
+    return 'srt';
+  }
+
+  // --- Server Time Sync ---
+  async getUtcTime(): Promise<{ RequestReceptionTime: string; ResponseTransmissionTime: string }> {
+    return this.request('/GetUtcTime', { method: 'GET' }, { timeoutMs: 5000 });
+  }
+
+  // --- Playback Session Reporting ---
+  async reportPlaybackStart(payload: {
+    ItemId: string;
+    MediaSourceId?: string;
+    PositionTicks: number;
+    IsPaused: boolean;
+    PlaySessionId: string;
+    CanSeek?: boolean;
+  }): Promise<void> {
+    await this.request(
+      '/Sessions/Playing',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          CanSeek: true,
+          PlayMethod: 'DirectPlay',
+          ...payload,
+        }),
+      },
+      { expectVoid: true },
+    );
+  }
+
+  async reportPlaybackProgress(payload: {
+    ItemId: string;
+    MediaSourceId?: string;
+    PositionTicks: number;
+    IsPaused: boolean;
+    PlaySessionId: string;
+    CanSeek?: boolean;
+  }): Promise<void> {
+    await this.request(
+      '/Sessions/Playing/Progress',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          CanSeek: true,
+          PlayMethod: 'DirectPlay',
+          ...payload,
+        }),
+      },
+      { expectVoid: true },
+    );
+  }
+
+  async reportPlaybackStopped(payload: {
+    ItemId: string;
+    MediaSourceId?: string;
+    PositionTicks: number;
+    PlaySessionId: string;
+  }): Promise<void> {
+    await this.request(
+      '/Sessions/Playing/Stopped',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      { expectVoid: true },
+    );
+  }
+
+  // --- SyncPlay REST API ---
+  async syncPlayList(): Promise<SyncPlayGroupInfo[]> {
+    const list = await this.request<JellyfinRawGroupInfo[]>('/SyncPlay/List');
+    return (list || []).map((g) => ({
+      groupId: g.GroupId,
+      groupName: g.GroupName,
+      state: g.State,
+      participants: g.Participants || [],
+      lastUpdatedAt: g.LastUpdatedAt,
+    }));
+  }
+
+  async syncPlayNew(groupName: string): Promise<JellyfinRawGroupInfo> {
+    return this.request('/SyncPlay/New', {
+      method: 'POST',
+      body: JSON.stringify({ GroupName: groupName }),
+    });
+  }
+
+  async syncPlayJoin(groupId: string): Promise<void> {
+    await this.request(
+      '/SyncPlay/Join',
+      {
+        method: 'POST',
+        body: JSON.stringify({ GroupId: groupId }),
+      },
+      { expectVoid: true },
+    );
+  }
+
+  async syncPlayLeave(): Promise<void> {
+    await this.request('/SyncPlay/Leave', { method: 'POST' }, { expectVoid: true });
+  }
+
+  async syncPlaySetNewQueue(params: {
+    playingQueue: string[];
+    playingItemPosition: number;
+    startPositionTicks: number;
+  }): Promise<void> {
+    await this.request(
+      '/SyncPlay/SetNewQueue',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          PlayingQueue: params.playingQueue,
+          PlayingItemPosition: params.playingItemPosition,
+          StartPositionTicks: params.startPositionTicks,
+        }),
+      },
+      { expectVoid: true },
+    );
+  }
+
+  async syncPlayPause(): Promise<void> {
+    await this.request('/SyncPlay/Pause', { method: 'POST' }, { expectVoid: true });
+  }
+
+  async syncPlayUnpause(): Promise<void> {
+    await this.request('/SyncPlay/Unpause', { method: 'POST' }, { expectVoid: true });
+  }
+
+  async syncPlaySeek(positionTicks: number): Promise<void> {
+    await this.request(
+      '/SyncPlay/Seek',
+      {
+        method: 'POST',
+        body: JSON.stringify({ PositionTicks: Math.max(0, Math.round(positionTicks)) }),
+      },
+      { expectVoid: true },
+    );
+  }
+
+  async syncPlayStop(): Promise<void> {
+    await this.request('/SyncPlay/Stop', { method: 'POST' }, { expectVoid: true });
+  }
+
+  async syncPlayBuffering(payload: {
+    When: string;
+    PositionTicks: number;
+    IsPlaying: boolean;
+    PlaylistItemId: string;
+  }): Promise<void> {
+    await this.request(
+      '/SyncPlay/Buffering',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      { expectVoid: true },
+    );
+  }
+
+  async syncPlayReady(payload: {
+    When: string;
+    PositionTicks: number;
+    IsPlaying: boolean;
+    PlaylistItemId: string;
+  }): Promise<void> {
+    await this.request(
+      '/SyncPlay/Ready',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      { expectVoid: true },
+    );
+  }
+
+  async syncPlayPing(pingMs: number): Promise<void> {
+    await this.request(
+      '/SyncPlay/Ping',
+      {
+        method: 'POST',
+        body: JSON.stringify({ Ping: Math.max(0, Math.round(pingMs)) }),
+      },
+      { expectVoid: true },
+    );
+  }
+
+  // --- WebSocket Connection ---
+  connectWebSocket(): void {
+    if (!this.serverUrl || !this.accessToken || !this.deviceId) return;
+    this.shouldReconnect = true;
+    this.openSocket();
+  }
+
+  disconnectWebSocket(): void {
+    this.shouldReconnect = false;
+    this.clearTimers();
+    if (this.ws) {
+      try {
+        this.ws.removeAllListeners();
+        this.ws.close();
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+    }
+    if (this.wsConnected) {
+      this.wsConnected = false;
+      this.emit('ws-state', false);
+    }
+  }
+
+  private openSocket(): void {
+    this.clearTimers();
+    if (this.ws) {
+      try {
+        this.ws.removeAllListeners();
+        this.ws.terminate();
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+    }
+
+    const wsBase = this.serverUrl.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
+    const wsUrl = `${wsBase}/socket?api_key=${encodeURIComponent(this.accessToken)}&deviceId=${encodeURIComponent(this.deviceId)}`;
+
+    const ws = new WebSocket(wsUrl, {
+      headers: { Authorization: this.buildAuthHeader(true) },
+    });
+    this.ws = ws;
+
+    ws.on('open', () => {
+      this.reconnectAttempt = 0;
+      this.wsConnected = true;
+      this.emit('ws-state', true);
+      // Report basic capabilities so Jellyfin registers this session for SyncPlay WS dispatch
+      void this.postSessionCapabilities().catch(() => {});
+      this.startKeepAlive(30_000);
+    });
+
+    ws.on('message', (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString('utf-8')) as {
+          MessageType?: string;
+          Data?: unknown;
+        };
+        if (msg.MessageType === 'ForceKeepAlive' && typeof msg.Data === 'number') {
+          this.startKeepAlive(Math.max(5000, Math.floor((msg.Data * 1000) / 2)));
+        } else if (msg.MessageType === 'SyncPlayCommand' && msg.Data) {
+          this.emit('syncplay-command', msg.Data as SyncPlayServerCommand);
+        } else if (msg.MessageType === 'SyncPlayGroupUpdate' && msg.Data) {
+          this.emit('syncplay-group-update', msg.Data as JellyfinGroupUpdateEvent);
+        }
+      } catch {
+        // ignore malformed frames
+      }
+    });
+
+    ws.on('close', () => {
+      this.clearKeepAlive();
+      if (this.wsConnected) {
+        this.wsConnected = false;
+        this.emit('ws-state', false);
+      }
+      this.scheduleReconnect();
+    });
+
+    ws.on('error', () => {
+      // 'close' follows and handles reconnect
+    });
+  }
+
+  private async postSessionCapabilities(): Promise<void> {
+    await this.request(
+      '/Sessions/Capabilities/Full',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          PlayableMediaTypes: ['Video'],
+          SupportedCommands: ['PlayState', 'Play'],
+          SupportsMediaControl: true,
+          SupportsPersistentIdentifier: true,
+        }),
+      },
+      { expectVoid: true },
+    );
+  }
+
+  private startKeepAlive(intervalMs: number): void {
+    this.clearKeepAlive();
+    this.keepAliveTimer = setInterval(() => {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        try {
+          this.ws.send(JSON.stringify({ MessageType: 'KeepAlive' }));
+        } catch {
+          // ignore
+        }
+      }
+    }, intervalMs);
+  }
+
+  private clearKeepAlive(): void {
+    if (this.keepAliveTimer) {
+      clearInterval(this.keepAliveTimer);
+      this.keepAliveTimer = null;
+    }
+  }
+
+  private clearTimers(): void {
+    this.clearKeepAlive();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (!this.shouldReconnect) return;
+    if (this.reconnectTimer) return;
+    const delay = Math.min(30_000, 1000 * Math.pow(2, Math.min(this.reconnectAttempt, 5)));
+    this.reconnectAttempt++;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.shouldReconnect) {
+        this.openSocket();
+      }
+    }, delay);
+  }
+
+  private imageUrl(itemId: string, type: 'Primary' | 'Backdrop' | 'Thumb', tag?: string, maxWidth = 480): string {
+    const qs = new URLSearchParams({ maxWidth: String(maxWidth), quality: '88' });
+    if (tag) qs.set('tag', tag);
+    return `${this.serverUrl}/Items/${encodeURIComponent(itemId)}/Images/${type}?${qs.toString()}`;
+  }
+
+  private mapItem(raw: RawBaseItem): MediaItem {
+    const ms = raw.MediaSources?.[0];
+    const videoStream = ms?.MediaStreams?.find((s) => s.Type === 'Video');
+    const streams: MediaStreamInfo[] | undefined = ms?.MediaStreams?.map((s) => ({
+      index: s.Index,
+      type: s.Type,
+      codec: s.Codec,
+      language: s.Language,
+      displayTitle: s.DisplayTitle,
+      title: s.Title,
+      isDefault: s.IsDefault,
+      isExternal: s.IsExternal,
+      deliveryUrl: s.DeliveryUrl,
+      isTextSubtitleStream: s.IsTextSubtitleStream,
+    }));
+
+    let posterUrl: string | undefined;
+    if (raw.ImageTags?.Primary) {
+      posterUrl = this.imageUrl(raw.Id, 'Primary', raw.ImageTags.Primary, 420);
+    } else if (raw.SeriesId && raw.SeriesPrimaryImageTag) {
+      posterUrl = this.imageUrl(raw.SeriesId, 'Primary', raw.SeriesPrimaryImageTag, 420);
+    }
+
+    let backdropUrl: string | undefined;
+    if (raw.BackdropImageTags?.[0]) {
+      backdropUrl = this.imageUrl(raw.Id, 'Backdrop', raw.BackdropImageTags[0], 1280);
+    } else if (raw.ParentBackdropItemId && raw.ParentBackdropImageTags?.[0]) {
+      backdropUrl = this.imageUrl(
+        raw.ParentBackdropItemId,
+        'Backdrop',
+        raw.ParentBackdropImageTags[0],
+        1280,
+      );
+    } else if (raw.ImageTags?.Primary) {
+      backdropUrl = this.imageUrl(raw.Id, 'Primary', raw.ImageTags.Primary, 960);
+    }
+
+    const thumbUrl = raw.ImageTags?.Thumb
+      ? this.imageUrl(raw.Id, 'Thumb', raw.ImageTags.Thumb, 640)
+      : backdropUrl || posterUrl;
+
+    return {
+      id: raw.Id,
+      name: raw.Name,
+      type: raw.Type,
+      overview: raw.Overview,
+      productionYear: raw.ProductionYear,
+      communityRating: raw.CommunityRating,
+      officialRating: raw.OfficialRating,
+      runtimeTicks: raw.RunTimeTicks ?? ms?.RunTimeTicks,
+      playbackPositionTicks: raw.UserData?.PlaybackPositionTicks ?? 0,
+      played: raw.UserData?.Played ?? false,
+      playedPercentage: raw.UserData?.PlayedPercentage,
+      seriesId: raw.SeriesId,
+      seriesName: raw.SeriesName,
+      seasonId: raw.SeasonId,
+      seasonName: raw.SeasonName,
+      parentIndexNumber: raw.ParentIndexNumber,
+      indexNumber: raw.IndexNumber,
+      posterUrl,
+      backdropUrl,
+      thumbUrl,
+      mediaSourceId: ms?.Id,
+      fileSizeBytes: ms?.Size,
+      container: ms?.Container,
+      videoCodec: videoStream?.Codec,
+      width: videoStream?.Width,
+      height: videoStream?.Height,
+      streams,
+      genres: raw.Genres,
+    };
+  }
+}

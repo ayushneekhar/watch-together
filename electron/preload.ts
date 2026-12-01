@@ -1,0 +1,86 @@
+import { contextBridge, ipcRenderer } from 'electron';
+import type {
+  DownloadEntry,
+  PlayerState,
+  SyncPlayState,
+  UpdateState,
+  WatchTogetherApi,
+} from '../shared/types';
+
+function subscribe<T>(channel: string, cb: (payload: T) => void): () => void {
+  const listener = (_evt: Electron.IpcRendererEvent, payload: T) => cb(payload);
+  ipcRenderer.on(channel, listener);
+  return () => {
+    ipcRenderer.off(channel, listener);
+  };
+}
+
+const api: WatchTogetherApi = {
+  auth: {
+    getSession: () => ipcRenderer.invoke('auth:getSession'),
+    login: (payload) => ipcRenderer.invoke('auth:login', payload),
+    logout: () => ipcRenderer.invoke('auth:logout'),
+  },
+  settings: {
+    get: () => ipcRenderer.invoke('settings:get'),
+    update: (patch) => ipcRenderer.invoke('settings:update', patch),
+    pickDownloadDir: () => ipcRenderer.invoke('settings:pickDownloadDir'),
+    checkHealth: () => ipcRenderer.invoke('settings:checkHealth'),
+  },
+  library: {
+    getHome: () => ipcRenderer.invoke('library:getHome'),
+    getItem: (itemId) => ipcRenderer.invoke('library:getItem', itemId),
+    getSeasons: (seriesId) => ipcRenderer.invoke('library:getSeasons', seriesId),
+    getEpisodes: (seriesId, seasonId) => ipcRenderer.invoke('library:getEpisodes', seriesId, seasonId),
+    search: (query) => ipcRenderer.invoke('library:search', query),
+  },
+  seerr: {
+    getDiscover: () => ipcRenderer.invoke('seerr:getDiscover'),
+    search: (query) => ipcRenderer.invoke('seerr:search', query),
+    getDetail: (mediaType, id) => ipcRenderer.invoke('seerr:getDetail', mediaType, id),
+    createRequest: (payload) => ipcRenderer.invoke('seerr:createRequest', payload),
+    getRequests: () => ipcRenderer.invoke('seerr:getRequests'),
+  },
+  downloads: {
+    list: () => ipcRenderer.invoke('downloads:list'),
+    getDiskUsage: () => ipcRenderer.invoke('downloads:getDiskUsage'),
+    start: (payload) => ipcRenderer.invoke('downloads:start', payload),
+    pause: (downloadId) => ipcRenderer.invoke('downloads:pause', downloadId),
+    resume: (downloadId) => ipcRenderer.invoke('downloads:resume', downloadId),
+    cancel: (downloadId) => ipcRenderer.invoke('downloads:cancel', downloadId),
+    deleteLocal: (downloadId) => ipcRenderer.invoke('downloads:deleteLocal', downloadId),
+    openFolder: (downloadId) => ipcRenderer.invoke('downloads:openFolder', downloadId),
+    onUpdated: (cb) => subscribe<DownloadEntry[]>('downloads:updated', cb),
+  },
+  player: {
+    getState: () => ipcRenderer.invoke('player:getState'),
+    playSolo: (payload) => ipcRenderer.invoke('player:playSolo', payload),
+    togglePause: () => ipcRenderer.invoke('player:togglePause'),
+    seek: (positionSec) => ipcRenderer.invoke('player:seek', positionSec),
+    setAudioTrack: (trackId) => ipcRenderer.invoke('player:setAudioTrack', trackId),
+    setSubTrack: (trackId) => ipcRenderer.invoke('player:setSubTrack', trackId),
+    stop: () => ipcRenderer.invoke('player:stop'),
+    onStateChanged: (cb) => subscribe<PlayerState>('player:state', cb),
+  },
+  syncPlay: {
+    getState: () => ipcRenderer.invoke('syncPlay:getState'),
+    refreshGroups: () => ipcRenderer.invoke('syncPlay:refreshGroups'),
+    watchTogether: (payload) => ipcRenderer.invoke('syncPlay:watchTogether', payload),
+    joinGroup: (payload) => ipcRenderer.invoke('syncPlay:joinGroup', payload),
+    confirmStreamFallback: (itemId) => ipcRenderer.invoke('syncPlay:confirmStreamFallback', itemId),
+    dismissMissingDownloadPrompt: () => ipcRenderer.invoke('syncPlay:dismissMissingDownloadPrompt'),
+    leaveGroup: () => ipcRenderer.invoke('syncPlay:leaveGroup'),
+    pause: () => ipcRenderer.invoke('syncPlay:pause'),
+    unpause: () => ipcRenderer.invoke('syncPlay:unpause'),
+    seek: (positionSec) => ipcRenderer.invoke('syncPlay:seek', positionSec),
+    onStateChanged: (cb) => subscribe<SyncPlayState>('syncPlay:state', cb),
+  },
+  updates: {
+    getState: () => ipcRenderer.invoke('updates:getState'),
+    check: () => ipcRenderer.invoke('updates:check'),
+    installNow: () => ipcRenderer.invoke('updates:installNow'),
+    onStateChanged: (cb) => subscribe<UpdateState>('updates:state', cb),
+  },
+};
+
+contextBridge.exposeInMainWorld('watchTogether', api);
