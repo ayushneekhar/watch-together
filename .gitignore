@@ -3,7 +3,7 @@ dist/
 dist-electron/
 release/
 server/dist/
-resources/mpv/
+resources/mpv*/
 *.log
 .DS_Store
 .env

@@ -1,0 +1,132 @@
+name: Release Watch Together
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag (e.g. v0.1.0). Defaults to v<package.json version>.'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Typecheck, Lint & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+
+  prepare-release:
+    name: Ensure GitHub Release
+    needs: verify
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          elif [[ -n "${{ github.event.inputs.release_tag }}" ]]; then
+            TAG="${{ github.event.inputs.release_tag }}"
+          else
+            VER="$(node -p "require('./package.json').version")"
+            TAG="v${VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" \
+              --title "Watch Together ${TAG}" \
+              --notes "Watch Together desktop release for Windows (NSIS installer with bundled mpv) and macOS (Apple Silicon & Intel DMG/ZIP with bundled mpv)." \
+              --target "${GITHUB_SHA}"
+          fi
+
+  build-windows:
+    name: Build Windows (NSIS + bundled mpv)
+    needs: prepare-release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Download & extract Windows mpv (x64)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; "User-Agent" = "watch-together-ci" }
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers $headers
+          $asset = $rel.assets | Where-Object { $_.name -match '^mpv-x86_64-\d{8}.*\.7z$' } | Select-Object -First 1
+          if (-not $asset) { throw "Could not find Windows x86_64 mpv archive in latest release" }
+          Write-Host "Downloading $($asset.name)..."
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "mpv-win.7z"
+          New-Item -ItemType Directory -Force -Path "resources/mpv-x64" | Out-Null
+          7z x "mpv-win.7z" -o"resources/mpv-x64" -y | Out-Null
+          Remove-Item "mpv-win.7z" -Force
+          if (-not (Test-Path "resources/mpv-x64/mpv.exe")) {
+            throw "resources/mpv-x64/mpv.exe missing after extraction!"
+          }
+          Get-ChildItem "resources/mpv-x64" | Select-Object Name, Length
+      - name: Build renderer and Electron main
+        run: |
+          npm run build:renderer
+          npm run build:electron
+      - name: Package and publish Windows NSIS installer
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npx electron-builder --win --x64 --config electron-builder.yml --publish always
+
+  build-macos:
+    name: Build macOS (arm64 & x64 DMG/ZIP + bundled mpv)
+    needs: prepare-release
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Download & extract macOS mpv bundles (arm64 + x64)
+        shell: bash
+        run: |
+          mkdir -p resources/mpv-arm64 resources/mpv-x64
+          curl -fSL "https://laboratory.stolendata.net/~djinn/mpv_osx/mpv-arm64-latest.tar.gz" -o mpv-arm64.tar.gz
+          tar -xzf mpv-arm64.tar.gz -C resources/mpv-arm64
+          rm -f mpv-arm64.tar.gz
+          test -x resources/mpv-arm64/mpv.app/Contents/MacOS/mpv
+
+          curl -fSL "https://laboratory.stolendata.net/~djinn/mpv_osx/mpv-latest.tar.gz" -o mpv-x64.tar.gz
+          tar -xzf mpv-x64.tar.gz -C resources/mpv-x64
+          rm -f mpv-x64.tar.gz
+          test -x resources/mpv-x64/mpv.app/Contents/MacOS/mpv
+      - name: Build renderer and Electron main
+        run: |
+          npm run build:renderer
+          npm run build:electron
+      - name: Package and publish macOS DMG & ZIP
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+        run: npx electron-builder --mac --arm64 --x64 --config electron-builder.yml --publish always

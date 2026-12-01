@@ -21,7 +21,7 @@ win:
         - x64
   icon: build/icon.ico
   extraResources:
-    - from: resources/mpv
+    - from: resources/mpv-${arch}
       to: mpv
       filter:
         - "**/*"
@@ -48,7 +48,7 @@ mac:
         - arm64
         - x64
   extraResources:
-    - from: resources/mpv
+    - from: resources/mpv-${arch}
       to: mpv
       filter:
         - "**/*"
