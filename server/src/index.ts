@@ -1,0 +1,224 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { parseClientRangeHeader } from '../../shared/download-utils';
+import { JellyfinAuthValidator } from './auth';
+import { TranscodeLruCache, type TranscodeProfile } from './cache';
+import { TranscoderManager } from './transcoder';
+
+const HOST = process.env.HOST || '127.0.0.1';
+const PORT = Number(process.env.PORT || 8925);
+const JELLYFIN_URL = process.env.JELLYFIN_URL || 'http://127.0.0.1:8096';
+const FFMPEG_PATH =
+  process.env.FFMPEG_PATH || '/home/ayushlive/tools/jellyfin-ffmpeg/ffmpeg';
+const FFPROBE_PATH =
+  process.env.FFPROBE_PATH || '/home/ayushlive/tools/jellyfin-ffmpeg/ffprobe';
+const CACHE_DIR =
+  process.env.CACHE_DIR || path.join(os.homedir(), '.cache', 'watch-together-transcoder');
+const MAX_CACHE_BYTES = Number(
+  process.env.MAX_CACHE_BYTES || 20 * 1024 * 1024 * 1024, // 20 GiB
+);
+
+function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(payload),
+    'Cache-Control': 'no-store',
+  });
+  res.end(payload);
+}
+
+async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > 1024 * 64) {
+      throw new Error('Request body too large');
+    }
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString('utf-8').trim();
+  if (!raw) return {};
+  return JSON.parse(raw) as Record<string, unknown>;
+}
+
+export function createTranscoderServer(opts?: {
+  jellyfinUrl?: string;
+  ffmpegPath?: string;
+  ffprobePath?: string;
+  cacheDir?: string;
+  maxCacheBytes?: number;
+}) {
+  const auth = new JellyfinAuthValidator(opts?.jellyfinUrl || JELLYFIN_URL);
+  const cache = new TranscodeLruCache(
+    opts?.cacheDir || CACHE_DIR,
+    opts?.maxCacheBytes || MAX_CACHE_BYTES,
+  );
+  const transcoder = new TranscoderManager({
+    ffmpegPath: opts?.ffmpegPath || FFMPEG_PATH,
+    ffprobePath: opts?.ffprobePath || FFPROBE_PATH,
+    cache,
+  });
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const method = (req.method || 'GET').toUpperCase();
+      const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+      const pathname = url.pathname.replace(/\/+$/, '') || '/';
+
+      if (method === 'GET' && pathname === '/api/health') {
+        sendJson(res, 200, {
+          ok: true,
+          nvenc: transcoder.nvencSupported,
+          cacheBytes: cache.totalBytes(),
+          maxCacheBytes: cache.maxBytes,
+          activeJobs: transcoder.getActiveCount(),
+        });
+        return;
+      }
+
+      // Every other endpoint requires a valid Jellyfin token
+      const token = auth.extractToken(req, url);
+      if (!token) {
+        sendJson(res, 401, { error: 'Missing Jellyfin token' });
+        return;
+      }
+      const user = await auth.validateToken(token);
+      if (!user) {
+        sendJson(res, 401, { error: 'Invalid Jellyfin token' });
+        return;
+      }
+
+      // POST /api/transcode
+      if (method === 'POST' && pathname === '/api/transcode') {
+        if (!user.canDownload) {
+          sendJson(res, 403, { error: 'User does not have download permission' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const itemId = typeof body.itemId === 'string' ? body.itemId.trim() : '';
+        const profile = body.profile === '1080p' || body.profile === '720p' ? (body.profile as TranscodeProfile) : null;
+        if (!itemId || !profile) {
+          sendJson(res, 400, { error: 'itemId and profile (1080p|720p) are required' });
+          return;
+        }
+        const item = await auth.resolveItem(token, user.userId, itemId);
+        if (!item) {
+          sendJson(res, 404, { error: 'Item not found or inaccessible' });
+          return;
+        }
+        const job = transcoder.startOrGetJob(item, profile);
+        sendJson(res, 200, job);
+        return;
+      }
+
+      // GET /api/transcode
+      if (method === 'GET' && pathname === '/api/transcode') {
+        sendJson(res, 200, {
+          jobs: transcoder.listJobs(),
+          cacheBytes: cache.totalBytes(),
+          maxCacheBytes: cache.maxBytes,
+        });
+        return;
+      }
+
+      // GET /api/transcode/:jobId/file (or HEAD)
+      const fileMatch = /^\/api\/transcode\/([a-zA-Z0-9_-]+)\/file$/.exec(pathname);
+      if (fileMatch && (method === 'GET' || method === 'HEAD')) {
+        const jobId = fileMatch[1];
+        const file = transcoder.getCompletedFile(jobId);
+        if (!file) {
+          sendJson(res, 404, { error: 'Transcoded file not ready or not found' });
+          return;
+        }
+
+        const range = parseClientRangeHeader(req.headers.range, file.sizeBytes);
+        const safeDispositionName = file.fileName.replace(/["\\\r\n]/g, '_');
+        const etag = `"${jobId}-${file.sizeBytes}"`;
+
+        if (!range.valid) {
+          res.writeHead(416, {
+            'Content-Range': `bytes */${file.sizeBytes}`,
+            'Accept-Ranges': 'bytes',
+          });
+          res.end();
+          return;
+        }
+
+        const chunkLen = range.end - range.start + 1;
+        const headers: http.OutgoingHttpHeaders = {
+          'Content-Type': 'video/x-matroska',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': chunkLen,
+          'Content-Disposition': `attachment; filename="${safeDispositionName}"; filename*=UTF-8''${encodeURIComponent(file.fileName)}`,
+          ETag: etag,
+          'Cache-Control': 'private, max-age=86400',
+        };
+        if (range.statusCode === 206) {
+          headers['Content-Range'] = `bytes ${range.start}-${range.end}/${file.sizeBytes}`;
+        }
+
+        res.writeHead(range.statusCode, headers);
+        if (method === 'HEAD') {
+          res.end();
+          return;
+        }
+
+        const stream = fs.createReadStream(file.filePath, {
+          start: range.start,
+          end: range.end,
+        });
+        stream.on('error', () => {
+          if (!res.headersSent) res.writeHead(500);
+          res.end();
+        });
+        req.on('close', () => {
+          stream.destroy();
+        });
+        stream.pipe(res);
+        return;
+      }
+
+      // GET /api/transcode/:jobId
+      const jobMatch = /^\/api\/transcode\/([a-zA-Z0-9_-]+)$/.exec(pathname);
+      if (jobMatch && method === 'GET') {
+        const job = transcoder.getJob(jobMatch[1]);
+        if (!job) {
+          sendJson(res, 404, { error: 'Job not found' });
+          return;
+        }
+        sendJson(res, 200, job);
+        return;
+      }
+
+      // DELETE /api/transcode/:jobId
+      if (jobMatch && method === 'DELETE') {
+        const deleted = transcoder.cancelOrDelete(jobMatch[1]);
+        sendJson(res, deleted ? 200 : 404, { deleted });
+        return;
+      }
+
+      sendJson(res, 404, { error: 'Not found' });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      sendJson(res, 500, { error: message });
+    }
+  });
+
+  return { server, transcoder, cache, auth };
+}
+
+if (require.main === module) {
+  const { server, transcoder } = createTranscoderServer();
+  void transcoder.detectNvenc().then((nvenc) => {
+    server.listen(PORT, HOST, () => {
+      console.log(
+        `[watch-together-transcoder] listening on http://${HOST}:${PORT} (nvenc=${nvenc}, jellyfin=${JELLYFIN_URL}, cacheDir=${CACHE_DIR})`,
+      );
+    });
+  });
+}

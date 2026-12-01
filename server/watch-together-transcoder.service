@@ -1,0 +1,22 @@
+[Unit]
+Description=Watch Together Companion NVENC Transcoder Service
+After=network-online.target jellyfin.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/ayushlive/code/watch-together
+Environment=HOST=127.0.0.1
+Environment=PORT=8925
+Environment=JELLYFIN_URL=http://127.0.0.1:8096
+Environment=FFMPEG_PATH=/home/ayushlive/tools/jellyfin-ffmpeg/ffmpeg
+Environment=FFPROBE_PATH=/home/ayushlive/tools/jellyfin-ffmpeg/ffprobe
+Environment=CACHE_DIR=%h/.cache/watch-together-transcoder
+Environment=MAX_CACHE_BYTES=21474836480
+ExecStart=/usr/bin/node /home/ayushlive/code/watch-together/server/dist/server/src/index.js
+Restart=on-failure
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=default.target
