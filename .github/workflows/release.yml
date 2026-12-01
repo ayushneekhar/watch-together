@@ -54,6 +54,7 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           if ! gh release view "${TAG}" >/dev/null 2>&1; then
             gh release create "${TAG}" \
+              --draft \
               --title "Watch Together ${TAG}" \
               --notes "Watch Together desktop release for Windows (NSIS installer with bundled mpv) and macOS (Apple Silicon & Intel DMG/ZIP with bundled mpv)." \
               --target "${GITHUB_SHA}"
@@ -141,3 +142,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CSC_IDENTITY_AUTO_DISCOVERY: false
         run: npx electron-builder --mac --arm64 --x64 --config electron-builder.yml --publish always
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [prepare-release, build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish draft release once all platform assets are uploaded
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: gh release edit "${TAG}" --draft=false --latest
