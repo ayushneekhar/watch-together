@@ -129,6 +129,7 @@ export class JellyfinClient extends EventEmitter {
   private reconnectAttempt = 0;
   private shouldReconnect = false;
   public wsConnected = false;
+  private cachedSpeedTest: { mbps: number; measuredAt: number } | null = null;
 
   configure(opts: {
     serverUrl: string;
@@ -322,6 +323,40 @@ export class JellyfinClient extends EventEmitter {
 
   getDownloadUrl(itemId: string): string {
     return `${this.serverUrl}/Items/${encodeURIComponent(itemId)}/Download`;
+  }
+
+  /**
+   * Measure real-world throughput (Mbps) to Jellyfin by fetching a 1 MiB byte range
+   * of an item. Cached for 2 minutes so repeated Watch Together clicks stay instant.
+   */
+  async measureThroughputMbps(itemId: string, forceRefresh = false): Promise<number | null> {
+    if (
+      !forceRefresh &&
+      this.cachedSpeedTest &&
+      Date.now() - this.cachedSpeedTest.measuredAt < 120_000
+    ) {
+      return this.cachedSpeedTest.mbps;
+    }
+    try {
+      const url = this.getDownloadUrl(itemId);
+      const t0 = performance.now();
+      const res = await fetch(url, {
+        headers: {
+          Authorization: this.buildAuthHeader(true),
+          Range: 'bytes=0-1048575',
+        },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok && res.status !== 206) return null;
+      const buf = await res.arrayBuffer();
+      const dtSec = Math.max(0.005, (performance.now() - t0) / 1000);
+      if (buf.byteLength < 64 * 1024) return null;
+      const mbps = (buf.byteLength * 8) / (dtSec * 1_000_000);
+      this.cachedSpeedTest = { mbps, measuredAt: Date.now() };
+      return mbps;
+    } catch {
+      return null;
+    }
   }
 
   getStreamUrl(itemId: string, mediaSourceId?: string): string {

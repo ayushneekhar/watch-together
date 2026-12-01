@@ -40,7 +40,74 @@ function setUpdateState(next: UpdateState): void {
   sendToRenderer('updates:state', updateState);
 }
 
+function isNewerVersion(latest: string, current: string): boolean {
+  const a = latest.replace(/^v/i, '').split('.').map((n) => Number(n) || 0);
+  const b = current.replace(/^v/i, '').split('.').map((n) => Number(n) || 0);
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const diff = (a[i] || 0) - (b[i] || 0);
+    if (diff !== 0) return diff > 0;
+  }
+  return false;
+}
+
+async function checkMacGitHubUpdate(): Promise<UpdateState> {
+  setUpdateState({ status: 'checking' });
+  try {
+    const res = await fetch(
+      'https://api.github.com/repos/ayushneekhar/watch-together/releases/latest',
+      {
+        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'Watch-Together' },
+        signal: AbortSignal.timeout(10_000),
+      },
+    );
+    if (!res.ok) {
+      throw new Error(`GitHub API HTTP ${res.status}`);
+    }
+    const rel = (await res.json()) as {
+      tag_name?: string;
+      html_url?: string;
+      assets?: Array<{ name: string; browser_download_url: string }>;
+    };
+    const latestVer = (rel.tag_name || '').replace(/^v/i, '');
+    const currentVer = app.getVersion();
+    if (!latestVer || !isNewerVersion(latestVer, currentVer)) {
+      setUpdateState({
+        status: 'not-available',
+        version: currentVer,
+        message: `Up to date (v${currentVer})`,
+      });
+      return updateState;
+    }
+
+    const archSuffix = process.arch === 'arm64' ? 'arm64.dmg' : 'x64.dmg';
+    const dmgAsset = (rel.assets || []).find((a) => a.name.endsWith(archSuffix));
+    setUpdateState({
+      status: 'available',
+      version: latestVer,
+      downloadUrl: dmgAsset?.browser_download_url || rel.html_url,
+      message: `Update v${latestVer} is available — download the new .dmg to update.`,
+    });
+    return updateState;
+  } catch (err) {
+    setUpdateState({
+      status: 'error',
+      message: err instanceof Error ? err.message : 'Update check failed',
+    });
+    return updateState;
+  }
+}
+
 function setupAutoUpdater(): void {
+  if (process.platform === 'darwin') {
+    // Unsigned macOS builds cannot use Squirrel in-place replacement; check GitHub Releases cleanly
+    if (app.isPackaged) {
+      setTimeout(() => {
+        void checkMacGitHubUpdate().catch(() => {});
+      }, 6000);
+    }
+    return;
+  }
+
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = true;
 
@@ -391,6 +458,9 @@ function registerIpcHandlers(): void {
   // Auto-updater
   ipcMain.handle('updates:getState', () => updateState);
   ipcMain.handle('updates:check', async () => {
+    if (process.platform === 'darwin') {
+      return checkMacGitHubUpdate();
+    }
     if (!app.isPackaged) {
       setUpdateState({
         status: 'not-available',
@@ -411,6 +481,13 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle('updates:installNow', () => {
     autoUpdater.quitAndInstall();
+  });
+  ipcMain.handle('updates:openDownload', async (_evt, url?: string) => {
+    const target =
+      url || updateState.downloadUrl || 'https://github.com/ayushneekhar/watch-together/releases/latest';
+    if (target.startsWith('https://')) {
+      await shell.openExternal(target);
+    }
   });
 }
 

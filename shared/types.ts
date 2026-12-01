@@ -31,6 +31,7 @@ export interface AppSettings {
   downloadDir: string;
   defaultQuality: QualityProfile;
   autoJoinGroup: boolean;
+  autoStreamOnFastConnection: boolean;
 }
 
 export interface MediaStreamInfo {
@@ -193,6 +194,14 @@ export interface SyncPlayQueueItem {
   PlaylistItemId: string;
 }
 
+export interface ConnectionAdvice {
+  measuredMbps: number | null;
+  itemBitrateMbps: number | null;
+  recommendation: 'stream' | 'download';
+  suggestedQuality: QualityProfile;
+  reason: string;
+}
+
 export interface SyncPlayState {
   connected: boolean;
   inGroup: boolean;
@@ -208,6 +217,7 @@ export interface SyncPlayState {
   driftSec: number;
   correctionMode: 'none' | 'speed' | 'seek';
   waitingForDownloadItem: MediaItem | null;
+  connectionAdvice: ConnectionAdvice | null;
   availableGroups: SyncPlayGroupInfo[];
   lastEventMessage: string | null;
 }
@@ -282,6 +292,7 @@ export interface UpdateState {
   version?: string;
   progress?: number;
   message?: string;
+  downloadUrl?: string;
 }
 
 export interface TranscoderHealth {
@@ -393,6 +404,7 @@ export interface WatchTogetherApi {
     getState: () => Promise<UpdateState>;
     check: () => Promise<UpdateState>;
     installNow: () => Promise<void>;
+    openDownload: (url?: string) => Promise<void>;
     onStateChanged: (cb: (state: UpdateState) => void) => () => void;
   };
   platform: string;

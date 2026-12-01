@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { evaluatePlaybackRecommendation } from '../shared/connection-advisor';
 import {
   SyncPlayEngine,
   secondsToTicks,
@@ -61,6 +62,7 @@ export class SyncPlayManager extends EventEmitter {
       driftSec: 0,
       correctionMode: 'none',
       waitingForDownloadItem: null,
+      connectionAdvice: null,
       availableGroups: [],
       lastEventMessage: null,
     };
@@ -260,18 +262,32 @@ export class SyncPlayManager extends EventEmitter {
 
     // Check if local copy exists BEFORE joining unless stream fallback was explicitly allowed
     const local = this.downloads.findCompletedByItemId(opts.itemId);
+    const settings = this.storage.getSettings();
     if (!local && !this.allowedStreamItemIds.has(opts.itemId)) {
       const item = await this.jellyfin.getItem(opts.itemId);
-      this.state.waitingForDownloadItem = item;
-      this.emitState();
-      return this.getState();
+      const mbps = await this.jellyfin.measureThroughputMbps(item.id);
+      const advice = evaluatePlaybackRecommendation({
+        measuredMbps: mbps,
+        fileSizeBytes: item.fileSizeBytes,
+        runtimeTicks: item.runtimeTicks,
+      });
+
+      if (advice.recommendation === 'stream' && settings.autoStreamOnFastConnection) {
+        // Fast connection: stream immediately without interrupting the user
+        this.allowedStreamItemIds.add(opts.itemId);
+        this.state.connectionAdvice = advice;
+      } else {
+        this.state.waitingForDownloadItem = item;
+        this.state.connectionAdvice = advice;
+        this.emitState();
+        return this.getState();
+      }
     }
 
     this.state.waitingForDownloadItem = null;
     await this.syncClock();
 
     const groups = await this.refreshGroups();
-    const settings = this.storage.getSettings();
 
     // If user specified a group, join it; else if autoJoinGroup is on and an open group exists, join it!
     const targetGroup =
@@ -390,6 +406,7 @@ export class SyncPlayManager extends EventEmitter {
 
   dismissMissingDownloadPrompt(): void {
     this.state.waitingForDownloadItem = null;
+    this.state.connectionAdvice = null;
     this.emitState();
   }
 
@@ -539,11 +556,27 @@ export class SyncPlayManager extends EventEmitter {
 
       const local = this.downloads.findCompletedByItemId(itemId);
       if (!local && !this.allowedStreamItemIds.has(itemId)) {
-        // Offer Download First vs Stream Fallback cleanly in the UI
-        this.state.waitingForDownloadItem = item;
-        this.state.lastEventMessage = 'Download required or choose stream fallback';
-        this.emitState();
-        return;
+        const mbps = await this.jellyfin.measureThroughputMbps(item.id);
+        const advice = evaluatePlaybackRecommendation({
+          measuredMbps: mbps,
+          fileSizeBytes: item.fileSizeBytes,
+          runtimeTicks: item.runtimeTicks,
+        });
+        const settings = this.storage.getSettings();
+        if (advice.recommendation === 'stream' && settings.autoStreamOnFastConnection) {
+          this.allowedStreamItemIds.add(itemId);
+          this.state.connectionAdvice = advice;
+        } else {
+          // Offer smart recommendation cleanly in the UI
+          this.state.waitingForDownloadItem = item;
+          this.state.connectionAdvice = advice;
+          this.state.lastEventMessage =
+            advice.recommendation === 'stream'
+              ? 'Fast connection — stream or download'
+              : 'Slow connection — download recommended';
+          this.emitState();
+          return;
+        }
       }
 
       this.state.waitingForDownloadItem = null;

@@ -63,6 +63,7 @@ const EMPTY_SYNCPLAY: SyncPlayState = {
   driftSec: 0,
   correctionMode: 'none',
   waitingForDownloadItem: null,
+  connectionAdvice: null,
   availableGroups: [],
   lastEventMessage: null,
 };
@@ -351,6 +352,7 @@ export const App: React.FC = () => {
         <MissingDownloadModal
           item={syncPlay.waitingForDownloadItem}
           defaultQuality={settings.defaultQuality}
+          advice={syncPlay.connectionAdvice}
           description={partner.missingDownloadCopy}
           onDownloadFirst={async (itemId, quality) => {
             await handleStartDownload(itemId, quality);

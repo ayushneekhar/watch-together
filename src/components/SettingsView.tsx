@@ -147,6 +147,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             className="h-4 w-4 accent-[#3DDC97]"
           />
         </label>
+
+        <label className="flex cursor-pointer items-center justify-between rounded-lg border border-[#242424] bg-black px-3.5 py-3">
+          <div>
+            <div className="text-xs font-medium text-[#F5F5F5]">
+              Auto-stream on fast connections
+            </div>
+            <div className="text-[11px] text-[#777777]">
+              Skip the download prompt and stream directly in mpv when your server connection is fast enough
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            checked={settings.autoStreamOnFastConnection}
+            onChange={(e) => void updatePatch({ autoStreamOnFastConnection: e.target.checked })}
+            className="h-4 w-4 accent-[#3DDC97]"
+          />
+        </label>
       </section>
 
       {/* Connection health */}
@@ -194,15 +211,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       </section>
 
       {/* Software Updates */}
-      <section className="flex items-center justify-between rounded-xl border border-[#242424] bg-[#141414] p-5">
+      <section className="flex items-center justify-between gap-4 rounded-xl border border-[#242424] bg-[#141414] p-5">
         <div>
           <h2 className="text-sm font-semibold text-[#F5F5F5]">Updates</h2>
           <p className="mt-0.5 text-xs text-[#888888]">
-            {updateState.status === 'idle' && 'Updates download automatically from GitHub Releases.'}
+            {updateState.status === 'idle' && 'Check GitHub Releases for new versions.'}
             {updateState.status === 'checking' && 'Checking for updates…'}
             {updateState.status === 'not-available' &&
-              (updateState.message || `Up to date (${updateState.version || '0.1.0'})`)}
-            {updateState.status === 'available' && `Update v${updateState.version} found, downloading…`}
+              (updateState.message || `Up to date (${updateState.version || '0.2.2'})`)}
+            {updateState.status === 'available' &&
+              (updateState.message || `Update v${updateState.version} found, downloading…`)}
             {updateState.status === 'downloading' && `Downloading update (${updateState.progress ?? 0}%)…`}
             {updateState.status === 'downloaded' && `Update v${updateState.version} ready to install.`}
             {updateState.status === 'error' && (updateState.message || 'Update check failed')}
@@ -212,15 +230,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <button
             type="button"
             onClick={() => void window.watchTogether.updates.installNow()}
-            className="rounded-lg bg-[#3DDC97] px-3.5 py-2 text-xs font-semibold text-black hover:bg-[#2EC584]"
+            className="shrink-0 rounded-lg bg-[#3DDC97] px-3.5 py-2 text-xs font-semibold text-black hover:bg-[#2EC584]"
           >
             Restart &amp; Update
+          </button>
+        ) : updateState.status === 'available' && updateState.downloadUrl ? (
+          <button
+            type="button"
+            onClick={() =>
+              void window.watchTogether.updates.openDownload(updateState.downloadUrl)
+            }
+            className="shrink-0 rounded-lg bg-[#3DDC97] px-3.5 py-2 text-xs font-semibold text-black hover:bg-[#2EC584]"
+          >
+            Download v{updateState.version}
           </button>
         ) : (
           <button
             type="button"
             onClick={() => void window.watchTogether.updates.check()}
-            className="rounded-lg border border-[#333333] bg-black px-3.5 py-2 text-xs font-medium text-[#F5F5F5] hover:border-[#3DDC97]"
+            className="shrink-0 rounded-lg border border-[#333333] bg-black px-3.5 py-2 text-xs font-medium text-[#F5F5F5] hover:border-[#3DDC97]"
           >
             Check for Updates
           </button>

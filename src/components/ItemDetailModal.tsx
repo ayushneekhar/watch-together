@@ -9,7 +9,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { formatBytes, formatDuration } from '../../shared/format';
+import { estimateQualitySizeBytes, formatBytes, formatDuration } from '../../shared/format';
 import { ticksToSeconds } from '../../shared/syncplay-engine';
 import type { DownloadEntry, MediaItem, QualityProfile } from '../../shared/types';
 
@@ -200,6 +200,11 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                   {QUALITY_OPTIONS.map((opt) => {
                     const selected = quality === opt.value;
+                    const estBytes = estimateQualitySizeBytes(
+                      opt.value,
+                      detail.runtimeTicks,
+                      detail.fileSizeBytes,
+                    );
                     return (
                       <button
                         key={opt.value}
@@ -211,7 +216,15 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                             : 'border-[#242424] bg-[#141414] text-[#9A9A9A] hover:border-[#3A3A3A]'
                         }`}
                       >
-                        <div className="text-xs font-medium">{opt.label}</div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-medium">{opt.label}</span>
+                          {estBytes ? (
+                            <span className="text-[11px] font-medium tabular-nums text-[#3DDC97]">
+                              {opt.value === 'original' ? '' : '~'}
+                              {formatBytes(estBytes)}
+                            </span>
+                          ) : null}
+                        </div>
                         <div className="mt-0.5 text-[10px] text-[#888888]">{opt.hint}</div>
                       </button>
                     );
@@ -285,7 +298,16 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                         ) : (
                           <Download className="h-4 w-4" />
                         )}
-                        Download ({quality})
+                        {(() => {
+                          const est = estimateQualitySizeBytes(
+                            quality,
+                            detail.runtimeTicks,
+                            detail.fileSizeBytes,
+                          );
+                          return est
+                            ? `Download (${quality} · ${quality === 'original' ? '' : '~'}${formatBytes(est)})`
+                            : `Download (${quality})`;
+                        })()}
                       </button>
 
                       <button

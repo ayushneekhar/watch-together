@@ -1,10 +1,12 @@
-import React, { useState } from 'react';
-import { Download, Link2, Radio, X } from 'lucide-react';
-import type { MediaItem, QualityProfile } from '../../shared/types';
+import React, { useEffect, useState } from 'react';
+import { Download, Gauge, Link2, Radio, X } from 'lucide-react';
+import { estimateQualitySizeBytes, formatBytes } from '../../shared/format';
+import type { ConnectionAdvice, MediaItem, QualityProfile } from '../../shared/types';
 
 interface MissingDownloadModalProps {
   item: MediaItem;
   defaultQuality: QualityProfile;
+  advice: ConnectionAdvice | null;
   description: string;
   onDownloadFirst: (itemId: string, quality: QualityProfile) => Promise<void>;
   onLinkExisting: (itemId: string) => Promise<void>;
@@ -15,14 +17,25 @@ interface MissingDownloadModalProps {
 export const MissingDownloadModal: React.FC<MissingDownloadModalProps> = ({
   item,
   defaultQuality,
+  advice,
   description,
   onDownloadFirst,
   onLinkExisting,
   onStreamFallback,
   onDismiss,
 }) => {
-  const [quality, setQuality] = useState<QualityProfile>(defaultQuality);
+  const [quality, setQuality] = useState<QualityProfile>(
+    advice?.suggestedQuality || defaultQuality,
+  );
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (advice?.suggestedQuality) {
+      setQuality(advice.suggestedQuality);
+    }
+  }, [advice?.suggestedQuality]);
+
+  const recommendStream = advice?.recommendation === 'stream';
 
   const title =
     item.type === 'Episode' && item.seriesName
@@ -46,77 +59,165 @@ export const MissingDownloadModal: React.FC<MissingDownloadModalProps> = ({
           </button>
         </div>
 
-        <p className="mt-4 text-xs leading-relaxed text-[#CCCCCC]">{description}</p>
+        {advice?.measuredMbps !== null && advice?.measuredMbps !== undefined && (
+          <div className="mt-3 inline-flex items-center gap-1.5 rounded-md border border-[#262626] bg-black px-2.5 py-1 text-[11px] tabular-nums text-[#CCCCCC]">
+            <Gauge className="h-3.5 w-3.5 text-[#3DDC97]" />
+            <span>
+              Server speed: ~
+              {advice.measuredMbps >= 100
+                ? Math.round(advice.measuredMbps)
+                : advice.measuredMbps}{' '}
+              Mbps
+            </span>
+            {advice.itemBitrateMbps ? (
+              <span className="text-[#777777]">· video ~{advice.itemBitrateMbps} Mbps</span>
+            ) : null}
+          </div>
+        )}
+
+        <p className="mt-3 text-xs leading-relaxed text-[#CCCCCC]">
+          {advice?.reason || description}
+        </p>
 
         <div className="mt-4 grid grid-cols-3 gap-2">
-          {(['720p', '1080p', 'original'] as QualityProfile[]).map((q) => (
-            <button
-              key={q}
-              type="button"
-              onClick={() => setQuality(q)}
-              className={`rounded-lg border px-2.5 py-2 text-xs font-medium ${
-                quality === q
-                  ? 'border-[#3DDC97] bg-[#0D261B] text-[#3DDC97]'
-                  : 'border-[#242424] bg-black text-[#9A9A9A]'
-              }`}
-            >
-              {q === '720p' ? '720p (~2.5M)' : q === '1080p' ? '1080p (~5M)' : 'Original'}
-            </button>
-          ))}
+          {(['720p', '1080p', 'original'] as QualityProfile[]).map((q) => {
+            const est = estimateQualitySizeBytes(q, item.runtimeTicks, item.fileSizeBytes);
+            return (
+              <button
+                key={q}
+                type="button"
+                onClick={() => setQuality(q)}
+                className={`rounded-lg border px-2.5 py-2 text-left text-xs font-medium ${
+                  quality === q
+                    ? 'border-[#3DDC97] bg-[#0D261B] text-[#3DDC97]'
+                    : 'border-[#242424] bg-black text-[#9A9A9A]'
+                }`}
+              >
+                <div>{q === '720p' ? '720p' : q === '1080p' ? '1080p' : 'Original'}</div>
+                <div className="mt-0.5 text-[10px] tabular-nums opacity-80">
+                  {est
+                    ? `${q === 'original' ? '' : '~'}${formatBytes(est)}`
+                    : q === '720p'
+                      ? '~2.5 Mbps'
+                      : q === '1080p'
+                        ? '~5 Mbps'
+                        : 'Source'}
+                </div>
+              </button>
+            );
+          })}
         </div>
 
         <div className="mt-5 flex flex-col gap-2">
-          <button
-            type="button"
-            disabled={busy}
-            onClick={async () => {
-              setBusy(true);
-              try {
-                await onDownloadFirst(item.id, quality);
-                await onDismiss();
-              } finally {
-                setBusy(false);
-              }
-            }}
-            className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#3DDC97] px-4 py-2.5 text-xs font-semibold text-black hover:bg-[#2EC584] disabled:opacity-50"
-          >
-            <Download className="h-4 w-4" />
-            Download First (Recommended)
-          </button>
+          {recommendStream ? (
+            <>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    await onStreamFallback(item.id);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#3DDC97] px-4 py-2.5 text-xs font-semibold text-black hover:bg-[#2EC584] disabled:opacity-50"
+              >
+                <Radio className="h-4 w-4" />
+                Stream Now (Recommended)
+              </button>
 
-          <button
-            type="button"
-            disabled={busy}
-            onClick={async () => {
-              setBusy(true);
-              try {
-                await onLinkExisting(item.id);
-              } finally {
-                setBusy(false);
-              }
-            }}
-            className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#3DDC97]/60 bg-[#0D261B] px-4 py-2.5 text-xs font-medium text-[#3DDC97] hover:bg-[#133526] disabled:opacity-50"
-          >
-            <Link2 className="h-4 w-4" />
-            I Already Have This File (Link &amp; Watch)
-          </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    await onLinkExisting(item.id);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#333333] bg-black px-4 py-2.5 text-xs font-medium text-[#CCCCCC] hover:border-[#3DDC97] hover:text-[#F5F5F5] disabled:opacity-50"
+              >
+                <Link2 className="h-4 w-4 text-[#3DDC97]" />
+                I Already Have This File (Link &amp; Watch)
+              </button>
 
-          <button
-            type="button"
-            disabled={busy}
-            onClick={async () => {
-              setBusy(true);
-              try {
-                await onStreamFallback(item.id);
-              } finally {
-                setBusy(false);
-              }
-            }}
-            className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#333333] bg-black px-4 py-2.5 text-xs font-medium text-[#CCCCCC] hover:border-[#3DDC97] hover:text-[#F5F5F5] disabled:opacity-50"
-          >
-            <Radio className="h-4 w-4" />
-            Stream Now Instead
-          </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    await onDownloadFirst(item.id, quality);
+                    await onDismiss();
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#2A2A2A] bg-black px-4 py-2.5 text-xs font-medium text-[#9A9A9A] hover:border-[#3DDC97] hover:text-[#F5F5F5] disabled:opacity-50"
+              >
+                <Download className="h-4 w-4" />
+                Download First ({quality})
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    await onDownloadFirst(item.id, quality);
+                    await onDismiss();
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#3DDC97] px-4 py-2.5 text-xs font-semibold text-black hover:bg-[#2EC584] disabled:opacity-50"
+              >
+                <Download className="h-4 w-4" />
+                Download First ({quality} · Recommended)
+              </button>
+
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    await onLinkExisting(item.id);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#3DDC97]/60 bg-[#0D261B] px-4 py-2.5 text-xs font-medium text-[#3DDC97] hover:bg-[#133526] disabled:opacity-50"
+              >
+                <Link2 className="h-4 w-4" />
+                I Already Have This File (Link &amp; Watch)
+              </button>
+
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    await onStreamFallback(item.id);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#333333] bg-black px-4 py-2.5 text-xs font-medium text-[#CCCCCC] hover:border-[#3DDC97] hover:text-[#F5F5F5] disabled:opacity-50"
+              >
+                <Radio className="h-4 w-4" />
+                Stream Now Instead
+              </button>
+            </>
+          )}
         </div>
       </div>
     </div>

@@ -12,7 +12,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { formatBytes, formatDuration } from '../../shared/format';
+import { estimateQualitySizeBytes, formatBytes, formatDuration } from '../../shared/format';
 import type {
   DiskUsageSummary,
   DownloadEntry,
@@ -182,11 +182,17 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
                     <span>
                       {entry.status === 'queued' && 'Queued'}
                       {entry.status === 'transcoding' &&
-                        `Encoding on server (${pct}%${entry.transcodeSpeed ? ` · ${entry.transcodeSpeed}` : ''})`}
+                        (() => {
+                          const est =
+                            entry.totalBytes > 0
+                              ? entry.totalBytes
+                              : estimateQualitySizeBytes(entry.quality, entry.runtimeTicks);
+                          return `Encoding on server (${pct}%${entry.transcodeSpeed ? ` · ${entry.transcodeSpeed}` : ''}${est ? ` · ~${formatBytes(est)}` : ''})`;
+                        })()}
                       {entry.status === 'downloading' &&
                         `${formatBytes(entry.downloadedBytes)} / ${entry.totalBytes > 0 ? formatBytes(entry.totalBytes) : '…'} (${pct}%)`}
                       {entry.status === 'paused' &&
-                        `Paused · ${formatBytes(entry.downloadedBytes)} saved`}
+                        `Paused · ${formatBytes(entry.downloadedBytes)}${entry.totalBytes > 0 ? ` / ${formatBytes(entry.totalBytes)}` : ''} saved`}
                       {entry.status === 'error' && (entry.error || 'Error')}
                     </span>
                     <span>

@@ -84,6 +84,7 @@ const api: WatchTogetherApi = {
     getState: () => ipcRenderer.invoke('updates:getState'),
     check: () => ipcRenderer.invoke('updates:check'),
     installNow: () => ipcRenderer.invoke('updates:installNow'),
+    openDownload: (url) => ipcRenderer.invoke('updates:openDownload', url),
     onStateChanged: (cb) => subscribe<UpdateState>('updates:state', cb),
   },
   platform: process.platform,

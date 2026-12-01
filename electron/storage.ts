@@ -45,6 +45,7 @@ export function getDefaultSettings(): AppSettings {
     downloadDir: getDefaultDownloadDir(),
     defaultQuality: '1080p',
     autoJoinGroup: true,
+    autoStreamOnFastConnection: true,
   };
 }
 
