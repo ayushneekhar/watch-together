@@ -129,6 +129,15 @@ export const App: React.FC = () => {
     showToast(`Added to Downloads (${quality})`);
   };
 
+  const handleLinkFile = async (itemId: string): Promise<boolean> => {
+    const linked = await window.watchTogether.downloads.linkFile({ itemId });
+    if (linked) {
+      showToast(`Linked local file for ${linked.title}`);
+      return true;
+    }
+    return false;
+  };
+
   const handlePlaySolo = async (itemId: string, allowStreamFallback = false) => {
     try {
       await window.watchTogether.player.playSolo({ itemId, allowStreamFallback });
@@ -284,6 +293,7 @@ export const App: React.FC = () => {
                 downloads={downloads}
                 onPlaySolo={(id) => handlePlaySolo(id, false)}
                 onWatchTogether={handleWatchTogether}
+                onToast={showToast}
               />
             )}
             {tab === 'settings' && (
@@ -310,6 +320,9 @@ export const App: React.FC = () => {
           defaultQuality={settings.defaultQuality}
           onClose={() => setSelectedItem(null)}
           onStartDownload={handleStartDownload}
+          onLinkFile={async (itemId) => {
+            await handleLinkFile(itemId);
+          }}
           onPlaySolo={handlePlaySolo}
           onWatchTogether={handleWatchTogether}
         />
@@ -323,6 +336,12 @@ export const App: React.FC = () => {
           onDownloadFirst={async (itemId, quality) => {
             await handleStartDownload(itemId, quality);
             setTab('downloads');
+          }}
+          onLinkExisting={async (itemId) => {
+            const ok = await handleLinkFile(itemId);
+            if (ok) {
+              await window.watchTogether.syncPlay.confirmLinkedLocal(itemId);
+            }
           }}
           onStreamFallback={(itemId) =>
             window.watchTogether.syncPlay.confirmStreamFallback(itemId)

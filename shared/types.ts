@@ -70,6 +70,7 @@ export interface MediaItem {
   mediaSourceId?: string;
   fileSizeBytes?: number;
   container?: string;
+  originalFileName?: string;
   videoCodec?: string;
   width?: number;
   height?: number;
@@ -124,11 +125,21 @@ export interface DownloadEntry {
   etaSeconds?: number;
   filePath: string;
   partPath: string;
+  isLinked?: boolean;
   subtitles: DownloadedSubtitle[];
   error?: string;
   createdAt: number;
   updatedAt: number;
   completedAt?: number;
+}
+
+export interface LocalFileMatchCandidate {
+  filePath: string;
+  fileName: string;
+  sizeBytes: number;
+  matchedItem: MediaItem | null;
+  confidence: 'high' | 'medium' | 'none';
+  alreadyLinked: boolean;
 }
 
 export interface DiskUsageSummary {
@@ -335,6 +346,15 @@ export interface WatchTogetherApi {
     resume: (downloadId: string) => Promise<void>;
     cancel: (downloadId: string) => Promise<void>;
     deleteLocal: (downloadId: string) => Promise<void>;
+    unlinkLocal: (downloadId: string) => Promise<void>;
+    linkFile: (payload: { itemId: string; filePath?: string }) => Promise<DownloadEntry | null>;
+    scanFolderForMatches: () => Promise<{
+      folderPath: string;
+      candidates: LocalFileMatchCandidate[];
+    } | null>;
+    linkMultiple: (
+      links: Array<{ itemId: string; filePath: string }>,
+    ) => Promise<DownloadEntry[]>;
     openFolder: (downloadId?: string) => Promise<void>;
     onUpdated: (cb: (entries: DownloadEntry[]) => void) => () => void;
   };
@@ -361,6 +381,7 @@ export interface WatchTogetherApi {
       allowStreamFallback?: boolean;
     }) => Promise<SyncPlayState>;
     confirmStreamFallback: (itemId: string) => Promise<void>;
+    confirmLinkedLocal: (itemId: string) => Promise<void>;
     dismissMissingDownloadPrompt: () => Promise<void>;
     leaveGroup: () => Promise<void>;
     pause: () => Promise<void>;

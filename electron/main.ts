@@ -280,6 +280,48 @@ function registerIpcHandlers(): void {
   ipcMain.handle('downloads:deleteLocal', (_evt, downloadId: string) =>
     downloads.deleteLocal(downloadId),
   );
+  ipcMain.handle('downloads:unlinkLocal', (_evt, downloadId: string) =>
+    downloads.unlink(downloadId),
+  );
+  ipcMain.handle(
+    'downloads:linkFile',
+    async (_evt, payload: { itemId: string; filePath?: string }) => {
+      let chosenPath = payload.filePath;
+      if (!chosenPath) {
+        if (!mainWindow) return null;
+        const res = await dialog.showOpenDialog(mainWindow, {
+          title: 'Select Already-Downloaded Video File',
+          properties: ['openFile'],
+          filters: [
+            {
+              name: 'Video Files',
+              extensions: ['mkv', 'mp4', 'm4v', 'avi', 'mov', 'webm', 'ts', 'wmv'],
+            },
+            { name: 'All Files', extensions: ['*'] },
+          ],
+        });
+        if (res.canceled || !res.filePaths[0]) return null;
+        chosenPath = res.filePaths[0];
+      }
+      return downloads.linkExistingFile(payload.itemId, chosenPath);
+    },
+  );
+  ipcMain.handle('downloads:scanFolderForMatches', async () => {
+    if (!mainWindow) return null;
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Choose Folder With Existing Downloads',
+      properties: ['openDirectory'],
+    });
+    if (res.canceled || !res.filePaths[0]) return null;
+    const folderPath = res.filePaths[0];
+    const candidates = await downloads.scanFolderForMatches(folderPath);
+    return { folderPath, candidates };
+  });
+  ipcMain.handle(
+    'downloads:linkMultiple',
+    (_evt, links: Array<{ itemId: string; filePath: string }>) =>
+      downloads.linkMultipleFiles(links),
+  );
   ipcMain.handle('downloads:openFolder', async (_evt, downloadId?: string) => {
     if (downloadId) {
       const entry = downloads.list().find((e) => e.id === downloadId);
@@ -334,6 +376,9 @@ function registerIpcHandlers(): void {
   );
   ipcMain.handle('syncPlay:confirmStreamFallback', (_evt, itemId: string) =>
     syncPlay.confirmStreamFallback(itemId),
+  );
+  ipcMain.handle('syncPlay:confirmLinkedLocal', (_evt, itemId: string) =>
+    syncPlay.confirmLinkedLocal(itemId),
   );
   ipcMain.handle('syncPlay:dismissMissingDownloadPrompt', () =>
     syncPlay.dismissMissingDownloadPrompt(),

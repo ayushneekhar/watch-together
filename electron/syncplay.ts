@@ -371,6 +371,23 @@ export class SyncPlayManager extends EventEmitter {
     }
   }
 
+  async confirmLinkedLocal(itemId: string): Promise<void> {
+    const pending = this.state.waitingForDownloadItem;
+    this.state.waitingForDownloadItem = null;
+    this.emitState();
+
+    if (this.state.inGroup && this.state.currentItemId === itemId && this.state.currentPlaylistItemId) {
+      await this.loadQueueItemIntoMpv(
+        itemId,
+        this.state.currentPlaylistItemId,
+        this.engine.getTimeline().anchorPositionTicks,
+        this.engine.getTimeline().isPlaying,
+      );
+    } else if (pending) {
+      await this.watchTogether({ itemId });
+    }
+  }
+
   dismissMissingDownloadPrompt(): void {
     this.state.waitingForDownloadItem = null;
     this.emitState();

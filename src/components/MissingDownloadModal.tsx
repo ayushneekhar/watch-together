@@ -1,11 +1,12 @@
 import React, { useState } from 'react';
-import { Download, Radio, X } from 'lucide-react';
+import { Download, Link2, Radio, X } from 'lucide-react';
 import type { MediaItem, QualityProfile } from '../../shared/types';
 
 interface MissingDownloadModalProps {
   item: MediaItem;
   defaultQuality: QualityProfile;
   onDownloadFirst: (itemId: string, quality: QualityProfile) => Promise<void>;
+  onLinkExisting: (itemId: string) => Promise<void>;
   onStreamFallback: (itemId: string) => Promise<void>;
   onDismiss: () => Promise<void>;
 }
@@ -14,6 +15,7 @@ export const MissingDownloadModal: React.FC<MissingDownloadModalProps> = ({
   item,
   defaultQuality,
   onDownloadFirst,
+  onLinkExisting,
   onStreamFallback,
   onDismiss,
 }) => {
@@ -81,6 +83,23 @@ export const MissingDownloadModal: React.FC<MissingDownloadModalProps> = ({
           >
             <Download className="h-4 w-4" />
             Download First (Recommended)
+          </button>
+
+          <button
+            type="button"
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              try {
+                await onLinkExisting(item.id);
+              } finally {
+                setBusy(false);
+              }
+            }}
+            className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#3DDC97]/60 bg-[#0D261B] px-4 py-2.5 text-xs font-medium text-[#3DDC97] hover:bg-[#133526] disabled:opacity-50"
+          >
+            <Link2 className="h-4 w-4" />
+            I Already Have This File (Link &amp; Watch)
           </button>
 
           <button

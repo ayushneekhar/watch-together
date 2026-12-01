@@ -3,6 +3,7 @@ import {
   Check,
   Download,
   Film,
+  Link2,
   Loader2,
   Play,
   Users,
@@ -18,6 +19,7 @@ interface ItemDetailModalProps {
   defaultQuality: QualityProfile;
   onClose: () => void;
   onStartDownload: (itemId: string, quality: QualityProfile) => Promise<void>;
+  onLinkFile: (itemId: string) => Promise<void>;
   onPlaySolo: (itemId: string, allowStreamFallback?: boolean) => Promise<void>;
   onWatchTogether: (itemId: string) => Promise<void>;
 }
@@ -34,6 +36,7 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
   defaultQuality,
   onClose,
   onStartDownload,
+  onLinkFile,
   onPlaySolo,
   onWatchTogether,
 }) => {
@@ -264,23 +267,44 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                           : 'Queued…'}
                     </div>
                   ) : (
-                    <button
-                      type="button"
-                      disabled={busyAction !== null}
-                      onClick={() =>
-                        runAction('download', async () => {
-                          await onStartDownload(detail.id, quality);
-                        })
-                      }
-                      className="flex items-center gap-2 rounded-lg border border-[#333333] bg-[#1C1C1C] px-4 py-2.5 text-sm font-medium text-[#F5F5F5] hover:border-[#3DDC97]"
-                    >
-                      {busyAction === 'download' ? (
-                        <Loader2 className="h-4 w-4 animate-spin" />
-                      ) : (
-                        <Download className="h-4 w-4" />
-                      )}
-                      Download ({quality})
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={() =>
+                          runAction('download', async () => {
+                            await onStartDownload(detail.id, quality);
+                          })
+                        }
+                        className="flex items-center gap-2 rounded-lg border border-[#333333] bg-[#1C1C1C] px-4 py-2.5 text-sm font-medium text-[#F5F5F5] hover:border-[#3DDC97]"
+                      >
+                        {busyAction === 'download' ? (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        ) : (
+                          <Download className="h-4 w-4" />
+                        )}
+                        Download ({quality})
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={() =>
+                          runAction('link', async () => {
+                            await onLinkFile(detail.id);
+                          })
+                        }
+                        className="flex items-center gap-2 rounded-lg border border-[#2C2C2C] bg-black px-3.5 py-2.5 text-xs font-medium text-[#CCCCCC] hover:border-[#3DDC97] hover:text-[#F5F5F5]"
+                        title="Already downloaded this movie? Link your existing file instead of downloading again."
+                      >
+                        {busyAction === 'link' ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Link2 className="h-3.5 w-3.5 text-[#3DDC97]" />
+                        )}
+                        I Already Have This File
+                      </button>
+                    </>
                   )}
                 </div>
               )}
@@ -386,18 +410,33 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                                   : 'Queued'}
                             </span>
                           ) : (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                runAction(`dl-${ep.id}`, async () => {
-                                  await onStartDownload(ep.id, quality);
-                                })
-                              }
-                              className="flex items-center gap-1.5 rounded-lg border border-[#2E2E2E] bg-[#141414] px-3 py-1.5 text-xs font-medium text-[#F5F5F5] hover:border-[#3DDC97]"
-                            >
-                              <Download className="h-3.5 w-3.5" />
-                              Download
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  runAction(`dl-${ep.id}`, async () => {
+                                    await onStartDownload(ep.id, quality);
+                                  })
+                                }
+                                className="flex items-center gap-1.5 rounded-lg border border-[#2E2E2E] bg-[#141414] px-3 py-1.5 text-xs font-medium text-[#F5F5F5] hover:border-[#3DDC97]"
+                              >
+                                <Download className="h-3.5 w-3.5" />
+                                Download
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  runAction(`link-${ep.id}`, async () => {
+                                    await onLinkFile(ep.id);
+                                  })
+                                }
+                                className="flex items-center gap-1 rounded-lg border border-[#262626] bg-black px-2.5 py-1.5 text-xs text-[#CCCCCC] hover:border-[#3DDC97] hover:text-[#F5F5F5]"
+                                title="Link existing local file for this episode"
+                              >
+                                <Link2 className="h-3.5 w-3.5 text-[#3DDC97]" />
+                                Link
+                              </button>
+                            </>
                           )}
 
                           <button

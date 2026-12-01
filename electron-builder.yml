@@ -1,6 +1,7 @@
 appId: dev.neekhar.watchtogether
 productName: Watch Together
 copyright: Copyright © 2026 Ayush Neekhar
+afterPack: scripts/adhoc-sign-mac.cjs
 directories:
   buildResources: build
   output: release

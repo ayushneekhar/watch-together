@@ -8,10 +8,12 @@ import {
   resolveResumeStrategy,
   sanitizeFilename,
 } from '../shared/download-utils';
+import { matchFileToLibrary } from '../shared/file-matcher';
 import type {
   DiskUsageSummary,
   DownloadEntry,
   DownloadedSubtitle,
+  LocalFileMatchCandidate,
   MediaItem,
   QualityProfile,
   TranscoderHealth,
@@ -290,6 +292,11 @@ export class DownloadManager extends EventEmitter {
   deleteLocal(downloadId: string): void {
     const entry = this.entries.get(downloadId);
     if (!entry) return;
+    // Safety: NEVER delete external linked files from the user's disk — only unlink!
+    if (entry.isLinked) {
+      this.unlink(downloadId);
+      return;
+    }
     this.clearRetryTimer(downloadId);
     if (this.activeId === downloadId) {
       entry.status = 'cancelled';
@@ -306,6 +313,193 @@ export class DownloadManager extends EventEmitter {
     }
     this.entries.delete(downloadId);
     this.persistAndEmit(true);
+  }
+
+  unlink(downloadId: string): void {
+    const entry = this.entries.get(downloadId);
+    if (!entry) return;
+    this.clearRetryTimer(downloadId);
+    if (this.activeId === downloadId) {
+      entry.status = 'cancelled';
+      this.abortController?.abort();
+    }
+    this.entries.delete(downloadId);
+    this.persistAndEmit(true);
+  }
+
+  async linkExistingFile(itemId: string, filePath: string): Promise<DownloadEntry> {
+    const resolvedPath = path.resolve(filePath);
+    if (!fs.existsSync(resolvedPath)) {
+      throw new Error(`File not found: ${resolvedPath}`);
+    }
+    const st = fs.statSync(resolvedPath);
+    if (!st.isFile()) {
+      throw new Error('Selected path is not a file');
+    }
+
+    const item = await this.jellyfin.getItem(itemId);
+
+    // Replace any existing completed or paused entry for the same itemId (without deleting existing linked files)
+    for (const [existingId, existing] of Array.from(this.entries.entries())) {
+      if (existing.itemId === itemId) {
+        if (this.activeId === existingId) {
+          existing.status = 'cancelled';
+          this.abortController?.abort();
+        }
+        this.entries.delete(existingId);
+      }
+    }
+
+    const subtitle =
+      item.type === 'Episode' && item.seriesName
+        ? `${item.seriesName} · S${String(item.parentIndexNumber ?? 1).padStart(2, '0')}E${String(item.indexNumber ?? 1).padStart(2, '0')}`
+        : item.productionYear
+          ? String(item.productionYear)
+          : undefined;
+
+    const sidecarSubs = this.discoverSidecarSubtitles(resolvedPath);
+    const now = Date.now();
+    const entry: DownloadEntry = {
+      id: crypto.randomUUID(),
+      itemId: item.id,
+      mediaSourceId: item.mediaSourceId,
+      title: item.name,
+      subtitle,
+      itemType: item.type,
+      seriesName: item.seriesName,
+      seasonNumber: item.parentIndexNumber,
+      episodeNumber: item.indexNumber,
+      posterUrl: item.posterUrl,
+      runtimeTicks: item.runtimeTicks,
+      quality: 'original',
+      status: 'completed',
+      downloadedBytes: st.size,
+      totalBytes: st.size,
+      speedBytesPerSec: 0,
+      filePath: resolvedPath,
+      partPath: '',
+      isLinked: true,
+      subtitles: sidecarSubs,
+      createdAt: now,
+      updatedAt: now,
+      completedAt: now,
+    };
+
+    this.entries.set(entry.id, entry);
+    this.persistAndEmit(true);
+    return entry;
+  }
+
+  async linkMultipleFiles(
+    links: Array<{ itemId: string; filePath: string }>,
+  ): Promise<DownloadEntry[]> {
+    const created: DownloadEntry[] = [];
+    for (const link of links) {
+      if (!link.itemId || !link.filePath) continue;
+      const entry = await this.linkExistingFile(link.itemId, link.filePath);
+      created.push(entry);
+    }
+    return created;
+  }
+
+  async scanFolderForMatches(folderPath: string): Promise<LocalFileMatchCandidate[]> {
+    const videoFiles = this.collectVideoFiles(folderPath, 4);
+    if (videoFiles.length === 0) return [];
+
+    const libraryItems = await this.jellyfin.getAllPlayableItems();
+    const linkedPaths = new Set(
+      Array.from(this.entries.values())
+        .filter((e) => e.status === 'completed')
+        .map((e) => path.resolve(e.filePath).toLowerCase()),
+    );
+
+    const candidates: LocalFileMatchCandidate[] = [];
+    for (const vf of videoFiles) {
+      const match = matchFileToLibrary(vf.filePath, libraryItems);
+      candidates.push({
+        filePath: vf.filePath,
+        fileName: path.basename(vf.filePath),
+        sizeBytes: vf.sizeBytes,
+        matchedItem: match.item,
+        confidence: match.confidence,
+        alreadyLinked: linkedPaths.has(path.resolve(vf.filePath).toLowerCase()),
+      });
+    }
+
+    // Sort high confidence matches first, then medium, then unmatched
+    const rank = { high: 0, medium: 1, none: 2 } as const;
+    return candidates.sort((a, b) => rank[a.confidence] - rank[b.confidence] || a.fileName.localeCompare(b.fileName));
+  }
+
+  private collectVideoFiles(
+    dir: string,
+    maxDepth: number,
+  ): Array<{ filePath: string; sizeBytes: number }> {
+    const VIDEO_EXTS = new Set(['.mkv', '.mp4', '.m4v', '.avi', '.mov', '.webm', '.ts', '.wmv']);
+    const MIN_SIZE_BYTES = 5 * 1024 * 1024; // Ignore tiny sample clips < 5 MB
+    const results: Array<{ filePath: string; sizeBytes: number }> = [];
+
+    const walk = (currentDir: string, depth: number) => {
+      if (depth > maxDepth) return;
+      let dirents: fs.Dirent[];
+      try {
+        dirents = fs.readdirSync(currentDir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const d of dirents) {
+        if (d.name.startsWith('.')) continue;
+        const full = path.join(currentDir, d.name);
+        if (d.isDirectory()) {
+          if (d.name.toLowerCase() === 'sample' || d.name.toLowerCase() === 'extras') continue;
+          walk(full, depth + 1);
+        } else if (d.isFile()) {
+          const ext = path.extname(d.name).toLowerCase();
+          if (!VIDEO_EXTS.has(ext)) continue;
+          try {
+            const st = fs.statSync(full);
+            if (st.size >= MIN_SIZE_BYTES) {
+              results.push({ filePath: full, sizeBytes: st.size });
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    };
+
+    walk(dir, 0);
+    return results;
+  }
+
+  private discoverSidecarSubtitles(videoPath: string): DownloadedSubtitle[] {
+    const SUB_EXTS = new Set(['.srt', '.ass', '.ssa', '.vtt']);
+    const parsed = path.parse(videoPath);
+    const stemLower = parsed.name.toLowerCase();
+    const found: DownloadedSubtitle[] = [];
+    try {
+      const files = fs.readdirSync(parsed.dir);
+      for (const name of files) {
+        const ext = path.extname(name).toLowerCase();
+        if (!SUB_EXTS.has(ext)) continue;
+        const baseNoExt = name.slice(0, -ext.length);
+        if (
+          baseNoExt.toLowerCase() === stemLower ||
+          baseNoExt.toLowerCase().startsWith(`${stemLower}.`)
+        ) {
+          const langSuffix = baseNoExt.slice(parsed.name.length).replace(/^\./, '') || 'und';
+          found.push({
+            language: langSuffix,
+            title: langSuffix === 'und' ? 'External' : langSuffix,
+            codec: ext.slice(1),
+            filePath: path.join(parsed.dir, name),
+          });
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return found;
   }
 
   shutdown(): void {

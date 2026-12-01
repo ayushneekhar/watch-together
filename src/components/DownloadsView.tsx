@@ -1,29 +1,44 @@
 import React, { useEffect, useState } from 'react';
 import {
   FolderOpen,
+  FolderSearch,
   HardDrive,
+  Loader2,
   Pause,
   Play,
   RotateCcw,
   Trash2,
+  Unlink2,
   Users,
   X,
 } from 'lucide-react';
 import { formatBytes, formatDuration } from '../../shared/format';
-import type { DiskUsageSummary, DownloadEntry } from '../../shared/types';
+import type {
+  DiskUsageSummary,
+  DownloadEntry,
+  LocalFileMatchCandidate,
+} from '../../shared/types';
+import { LinkFolderModal } from './LinkFolderModal';
 
 interface DownloadsViewProps {
   downloads: DownloadEntry[];
   onPlaySolo: (itemId: string) => Promise<void>;
   onWatchTogether: (itemId: string) => Promise<void>;
+  onToast?: (msg: string) => void;
 }
 
 export const DownloadsView: React.FC<DownloadsViewProps> = ({
   downloads,
   onPlaySolo,
   onWatchTogether,
+  onToast,
 }) => {
   const [usage, setUsage] = useState<DiskUsageSummary | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [scanResult, setScanResult] = useState<{
+    folderPath: string;
+    candidates: LocalFileMatchCandidate[];
+  } | null>(null);
 
   const refreshUsage = () => {
     void window.watchTogether.downloads.getDiskUsage().then(setUsage).catch(() => {});
@@ -32,6 +47,20 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
   useEffect(() => {
     refreshUsage();
   }, [downloads]);
+
+  const handleScanFolder = async () => {
+    setScanning(true);
+    try {
+      const res = await window.watchTogether.downloads.scanFolderForMatches();
+      if (res) {
+        setScanResult(res);
+      }
+    } catch (err) {
+      onToast?.(err instanceof Error ? err.message : 'Could not scan folder');
+    } finally {
+      setScanning(false);
+    }
+  };
 
   const active = downloads.filter((d) => d.status !== 'completed' && d.status !== 'cancelled');
   const completed = downloads.filter((d) => d.status === 'completed');
@@ -46,24 +75,40 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
           </p>
         </div>
 
-        {usage && (
-          <div className="flex items-center gap-3 rounded-lg border border-[#242424] bg-[#141414] px-3.5 py-2">
-            <HardDrive className="h-4 w-4 text-[#3DDC97]" />
-            <div className="text-xs">
-              <span className="font-medium tabular-nums text-[#F5F5F5]">
-                {formatBytes(usage.usedBytes)}
-              </span>
-              <span className="text-[#888888]"> · {usage.totalFiles} local files</span>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            disabled={scanning}
+            onClick={() => void handleScanFolder()}
+            className="flex items-center gap-1.5 rounded-lg border border-[#3DDC97]/60 bg-[#0D261B] px-3.5 py-2 text-xs font-medium text-[#3DDC97] hover:bg-[#133526] disabled:opacity-50"
+          >
+            {scanning ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <FolderSearch className="h-3.5 w-3.5" />
+            )}
+            {scanning ? 'Scanning…' : 'Link Existing Folder'}
+          </button>
+
+          {usage && (
+            <div className="flex items-center gap-3 rounded-lg border border-[#242424] bg-[#141414] px-3.5 py-2">
+              <HardDrive className="h-4 w-4 text-[#3DDC97]" />
+              <div className="text-xs">
+                <span className="font-medium tabular-nums text-[#F5F5F5]">
+                  {formatBytes(usage.usedBytes)}
+                </span>
+                <span className="text-[#888888]"> · {usage.totalFiles} local files</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void window.watchTogether.downloads.openFolder()}
+                className="ml-2 rounded border border-[#2C2C2C] bg-black px-2 py-1 text-[11px] text-[#CCCCCC] hover:border-[#3DDC97]"
+              >
+                Open Folder
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => void window.watchTogether.downloads.openFolder()}
-              className="ml-2 rounded border border-[#2C2C2C] bg-black px-2 py-1 text-[11px] text-[#CCCCCC] hover:border-[#3DDC97]"
-            >
-              Open Folder
-            </button>
-          </div>
-        )}
+          )}
+        </div>
       </div>
 
       {/* Active Queue */}
@@ -201,9 +246,15 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
                     <span className="truncate text-sm font-medium text-[#F5F5F5]">
                       {entry.title}
                     </span>
-                    <span className="rounded border border-[#2A2A2A] bg-black px-1.5 py-0.5 text-[10px] uppercase text-[#9A9A9A]">
-                      {entry.quality}
-                    </span>
+                    {entry.isLinked ? (
+                      <span className="rounded border border-[#3DDC97]/40 bg-[#0D261B] px-1.5 py-0.5 text-[10px] font-medium text-[#3DDC97]">
+                        Linked
+                      </span>
+                    ) : (
+                      <span className="rounded border border-[#2A2A2A] bg-black px-1.5 py-0.5 text-[10px] uppercase text-[#9A9A9A]">
+                        {entry.quality}
+                      </span>
+                    )}
                   </div>
                   <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs tabular-nums text-[#888888]">
                     {entry.subtitle && <span>{entry.subtitle}</span>}
@@ -239,20 +290,40 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
                   >
                     <FolderOpen className="h-3.5 w-3.5" />
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => void window.watchTogether.downloads.deleteLocal(entry.id)}
-                    className="rounded-lg border border-[#2E2E2E] bg-black p-2 text-[#9A9A9A] hover:border-[#6B2A2A] hover:text-[#F28B82]"
-                    title="Delete local copy"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                  {entry.isLinked ? (
+                    <button
+                      type="button"
+                      onClick={() => void window.watchTogether.downloads.unlinkLocal(entry.id)}
+                      className="rounded-lg border border-[#2E2E2E] bg-black p-2 text-[#9A9A9A] hover:border-[#6B2A2A] hover:text-[#F28B82]"
+                      title="Unlink from Watch Together (keeps your file on disk)"
+                    >
+                      <Unlink2 className="h-3.5 w-3.5" />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void window.watchTogether.downloads.deleteLocal(entry.id)}
+                      className="rounded-lg border border-[#2E2E2E] bg-black p-2 text-[#9A9A9A] hover:border-[#6B2A2A] hover:text-[#F28B82]"
+                      title="Delete local copy"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
                 </div>
               </div>
             ))}
           </div>
         )}
       </section>
+
+      {scanResult && (
+        <LinkFolderModal
+          folderPath={scanResult.folderPath}
+          candidates={scanResult.candidates}
+          onClose={() => setScanResult(null)}
+          onLinked={(count) => onToast?.(`Linked ${count} existing file${count === 1 ? '' : 's'}`)}
+        />
+      )}
     </div>
   );
 };

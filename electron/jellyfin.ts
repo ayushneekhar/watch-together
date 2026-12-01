@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import os from 'node:os';
+import path from 'node:path';
 import WebSocket from 'ws';
 import type { SyncPlayServerCommand } from '../shared/syncplay-engine';
 import type {
@@ -86,6 +87,7 @@ interface RawBaseItem {
   Id: string;
   Name: string;
   Type: string;
+  Path?: string;
   Overview?: string;
   ProductionYear?: number;
   CommunityRating?: number;
@@ -303,7 +305,17 @@ export class JellyfinClient extends EventEmitter {
   async searchItems(query: string): Promise<MediaItem[]> {
     const uid = encodeURIComponent(this.userId);
     const res = await this.request<{ Items: RawBaseItem[] }>(
-      `/Users/${uid}/Items?Recursive=true&IncludeItemTypes=Movie,Series,Episode&SearchTerm=${encodeURIComponent(query)}&Limit=30&Fields=Overview,MediaSources,Genres`,
+      `/Users/${uid}/Items?Recursive=true&IncludeItemTypes=Movie,Series,Episode&SearchTerm=${encodeURIComponent(query)}&Limit=30&Fields=Overview,MediaSources,Genres,Path`,
+    );
+    return (res.Items || []).map((i) => this.mapItem(i));
+  }
+
+  async getAllPlayableItems(): Promise<MediaItem[]> {
+    const uid = encodeURIComponent(this.userId);
+    const res = await this.request<{ Items: RawBaseItem[] }>(
+      `/Users/${uid}/Items?Recursive=true&IncludeItemTypes=Movie,Episode&SortBy=SortName&SortOrder=Ascending&Limit=2000&Fields=Path,MediaSources`,
+      {},
+      { timeoutMs: 25_000 },
     );
     return (res.Items || []).map((i) => this.mapItem(i));
   }
@@ -737,6 +749,7 @@ export class JellyfinClient extends EventEmitter {
       mediaSourceId: ms?.Id,
       fileSizeBytes: ms?.Size,
       container: ms?.Container,
+      originalFileName: raw.Path ? path.basename(raw.Path) : undefined,
       videoCodec: videoStream?.Codec,
       width: videoStream?.Width,
       height: videoStream?.Height,

@@ -21,7 +21,8 @@ A desktop app (Windows & macOS) built so you can **download movies & shows local
 ### Watching a movie or episode
 1. Browse **Library** (or request something new in **Discover**).
 2. Open a movie or episode, pick **1080p Smaller** or **720p Compact** (great for slow Wi-Fi), and click **Download**.
-3. Once downloaded, click **Watch with Ayush** — it plays your local copy in mpv and automatically creates or joins the shared Watch Together room.
+3. **Already have it downloaded?** Click **I Already Have This File** on any movie/episode — or open **Downloads → Link Existing Folder** to scan an entire folder of movies/episodes and auto-match them to Jellyfin in one click (your files stay untouched and are never deleted if you unlink).
+4. Once downloaded or linked, click **Watch with Ayush** — it plays your local copy in mpv and automatically creates or joins the shared Watch Together room.
 
 ---
 
@@ -30,6 +31,10 @@ A desktop app (Windows & macOS) built so you can **download movies & shows local
 You can join from **anywhere** — every client shares the exact same Jellyfin SyncPlay room:
 
 - **Watch Together app (macOS or Windows)**: Install the `.dmg` (Apple Silicon or Intel, mpv bundled) or Windows `.exe` from [GitHub Releases](https://github.com/ayushneekhar/watch-together/releases/latest), sign in as `ayush`, and click **Join Room** in the top banner (or **Watch with Ayush** on the same title).
+  - **macOS first-launch note** (unsigned build): after dragging `Watch Together.app` into `/Applications`, run once in Terminal:
+    ```bash
+    xattr -cr "/Applications/Watch Together.app"
+    ```
 - **Stock Jellyfin Web / Mobile / Android TV**: Open Jellyfin, click the **SyncPlay (group)** icon in the top bar, and join the open **"Watch Together"** group — Jellyfin streams normally to you while Amrita plays her local file in sync.
 - **PC Control**: Join the same Jellyfin SyncPlay group directly.
 
