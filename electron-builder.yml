@@ -1,0 +1,56 @@
+appId: dev.neekhar.watchtogether
+productName: Watch Together
+copyright: Copyright © 2026 Ayush Neekhar
+directories:
+  buildResources: build
+  output: release
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - package.json
+asar: true
+publish:
+  provider: github
+  owner: ayushneekhar
+  repo: watch-together
+  releaseType: release
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: build/icon.ico
+  extraResources:
+    - from: resources/mpv
+      to: mpv
+      filter:
+        - "**/*"
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Watch Together
+  artifactName: "Watch-Together-Setup-${version}.${ext}"
+mac:
+  category: public.app-category.entertainment
+  icon: build/icon.icns
+  hardenedRuntime: false
+  gatekeeperAssess: false
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+        - x64
+  extraResources:
+    - from: resources/mpv
+      to: mpv
+      filter:
+        - "**/*"
+dmg:
+  artifactName: "Watch-Together-${version}-${arch}.${ext}"

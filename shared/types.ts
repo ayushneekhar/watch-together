@@ -1,0 +1,377 @@
+export const TICKS_PER_SECOND = 10_000_000;
+export const TICKS_PER_MS = 10_000;
+
+export const DEFAULT_JELLYFIN_URL = 'https://ayushlive-hp-pavilion.tail65e4a4.ts.net:8920';
+export const DEFAULT_SEERR_URL = 'https://ayushlive-hp-pavilion.tail65e4a4.ts.net:5055';
+export const DEFAULT_TRANSCODER_URL = 'https://ayushlive-hp-pavilion.tail65e4a4.ts.net:8925';
+
+export type QualityProfile = 'original' | '1080p' | '720p';
+
+export interface ServerConfig {
+  jellyfinUrl: string;
+  seerrUrl: string;
+  transcoderUrl: string;
+}
+
+export interface AuthSession {
+  serverUrl: string;
+  seerrUrl: string;
+  transcoderUrl: string;
+  userId: string;
+  username: string;
+  serverName: string;
+  seerrConnected: boolean;
+  canDownload: boolean;
+}
+
+export interface AppSettings {
+  jellyfinUrl: string;
+  seerrUrl: string;
+  transcoderUrl: string;
+  downloadDir: string;
+  defaultQuality: QualityProfile;
+  autoJoinGroup: boolean;
+}
+
+export interface MediaStreamInfo {
+  index: number;
+  type: 'Video' | 'Audio' | 'Subtitle' | 'EmbeddedImage' | string;
+  codec?: string;
+  language?: string;
+  displayTitle?: string;
+  title?: string;
+  isDefault?: boolean;
+  isExternal?: boolean;
+  deliveryUrl?: string;
+  isTextSubtitleStream?: boolean;
+}
+
+export interface MediaItem {
+  id: string;
+  name: string;
+  type: 'Movie' | 'Series' | 'Season' | 'Episode' | string;
+  overview?: string;
+  productionYear?: number;
+  communityRating?: number;
+  officialRating?: string;
+  runtimeTicks?: number;
+  playbackPositionTicks?: number;
+  played?: boolean;
+  playedPercentage?: number;
+  seriesId?: string;
+  seriesName?: string;
+  seasonId?: string;
+  seasonName?: string;
+  parentIndexNumber?: number;
+  indexNumber?: number;
+  posterUrl?: string;
+  backdropUrl?: string;
+  thumbUrl?: string;
+  mediaSourceId?: string;
+  fileSizeBytes?: number;
+  container?: string;
+  videoCodec?: string;
+  width?: number;
+  height?: number;
+  streams?: MediaStreamInfo[];
+  genres?: string[];
+}
+
+export interface HomeData {
+  continueWatching: MediaItem[];
+  recentlyAdded: MediaItem[];
+  movies: MediaItem[];
+  shows: MediaItem[];
+}
+
+export type DownloadStatus =
+  | 'queued'
+  | 'transcoding'
+  | 'downloading'
+  | 'paused'
+  | 'completed'
+  | 'error'
+  | 'cancelled';
+
+export interface DownloadedSubtitle {
+  language: string;
+  title: string;
+  codec: string;
+  filePath: string;
+}
+
+export interface DownloadEntry {
+  id: string;
+  itemId: string;
+  mediaSourceId?: string;
+  title: string;
+  subtitle?: string;
+  itemType: string;
+  seriesName?: string;
+  seasonNumber?: number;
+  episodeNumber?: number;
+  posterUrl?: string;
+  runtimeTicks?: number;
+  quality: QualityProfile;
+  status: DownloadStatus;
+  transcodeJobId?: string;
+  transcodeProgress?: number;
+  transcodeSpeed?: string;
+  transcodeEtaSeconds?: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  speedBytesPerSec: number;
+  etaSeconds?: number;
+  filePath: string;
+  partPath: string;
+  subtitles: DownloadedSubtitle[];
+  error?: string;
+  createdAt: number;
+  updatedAt: number;
+  completedAt?: number;
+}
+
+export interface DiskUsageSummary {
+  downloadDir: string;
+  totalFiles: number;
+  usedBytes: number;
+}
+
+export interface MpvTrack {
+  id: number;
+  type: 'video' | 'audio' | 'sub';
+  title?: string;
+  lang?: string;
+  codec?: string;
+  selected: boolean;
+  external?: boolean;
+}
+
+export interface PlayerState {
+  running: boolean;
+  itemId: string | null;
+  itemTitle: string | null;
+  sourceMode: 'local' | 'stream' | null;
+  filePath: string | null;
+  paused: boolean;
+  positionSec: number;
+  durationSec: number;
+  speed: number;
+  buffering: boolean;
+  tracks: MpvTrack[];
+  activeAudioId: number | null;
+  activeSubId: number | null;
+  mpvAvailable: boolean;
+  mpvPath: string | null;
+}
+
+export type SyncPlayGroupState = 'Idle' | 'Waiting' | 'Paused' | 'Playing';
+
+export interface SyncPlayGroupInfo {
+  groupId: string;
+  groupName: string;
+  state: SyncPlayGroupState;
+  participants: string[];
+  lastUpdatedAt: string;
+  currentItemId?: string;
+  currentItemTitle?: string;
+}
+
+export interface SyncPlayQueueItem {
+  ItemId: string;
+  PlaylistItemId: string;
+}
+
+export interface SyncPlayState {
+  connected: boolean;
+  inGroup: boolean;
+  groupId: string | null;
+  groupName: string | null;
+  groupState: SyncPlayGroupState;
+  participants: string[];
+  currentItemId: string | null;
+  currentPlaylistItemId: string | null;
+  currentItemTitle: string | null;
+  serverTimeOffsetMs: number;
+  rttMs: number;
+  driftSec: number;
+  correctionMode: 'none' | 'speed' | 'seek';
+  waitingForDownloadItem: MediaItem | null;
+  availableGroups: SyncPlayGroupInfo[];
+  lastEventMessage: string | null;
+}
+
+export interface SeerrMediaStatus {
+  status: number; // 1=unknown, 2=pending, 3=processing, 4=partially_available, 5=available
+  downloadStatus?: Array<{
+    size: number;
+    sizeLeft: number;
+    status: string;
+    title?: string;
+    timeLeft?: string;
+    estimatedCompletionTime?: string;
+  }>;
+  requests?: Array<{
+    id: number;
+    status: number; // 1=pending, 2=approved, 3=declined
+    createdAt: string;
+    seasons?: Array<{ seasonNumber: number; status: number }>;
+  }>;
+  jellyfinMediaId?: string;
+}
+
+export interface SeerrItem {
+  id: number;
+  mediaType: 'movie' | 'tv';
+  title: string;
+  overview: string;
+  releaseDate?: string;
+  voteAverage?: number;
+  posterUrl?: string;
+  backdropUrl?: string;
+  mediaInfo?: SeerrMediaStatus;
+}
+
+export interface SeerrSeason {
+  id: number;
+  seasonNumber: number;
+  name: string;
+  episodeCount: number;
+  airDate?: string;
+  overview?: string;
+  posterUrl?: string;
+}
+
+export interface SeerrDetail extends SeerrItem {
+  tagline?: string;
+  runtime?: number;
+  numberOfSeasons?: number;
+  seasons?: SeerrSeason[];
+  genres?: string[];
+}
+
+export interface SeerrRequestEntry {
+  id: number;
+  status: number;
+  createdAt: string;
+  type: 'movie' | 'tv';
+  mediaId: number;
+  tmdbId: number;
+  title: string;
+  posterUrl?: string;
+  mediaStatus: number;
+  requestedBy?: string;
+  seasons?: number[];
+  downloadProgress?: number;
+  downloadTimeLeft?: string;
+}
+
+export interface UpdateState {
+  status: 'idle' | 'checking' | 'available' | 'not-available' | 'downloading' | 'downloaded' | 'error';
+  version?: string;
+  progress?: number;
+  message?: string;
+}
+
+export interface TranscoderHealth {
+  ok: boolean;
+  nvenc: boolean;
+  cacheBytes: number;
+  maxCacheBytes: number;
+  activeJobs: number;
+  error?: string;
+}
+
+export interface WatchTogetherApi {
+  auth: {
+    getSession: () => Promise<AuthSession | null>;
+    login: (payload: {
+      jellyfinUrl: string;
+      seerrUrl: string;
+      transcoderUrl: string;
+      username: string;
+      password: string;
+    }) => Promise<AuthSession>;
+    logout: () => Promise<void>;
+  };
+  settings: {
+    get: () => Promise<AppSettings>;
+    update: (patch: Partial<AppSettings>) => Promise<AppSettings>;
+    pickDownloadDir: () => Promise<string | null>;
+    checkHealth: () => Promise<{
+      jellyfin: boolean;
+      seerr: boolean;
+      transcoder: TranscoderHealth;
+      mpv: { available: boolean; path: string | null };
+    }>;
+  };
+  library: {
+    getHome: () => Promise<HomeData>;
+    getItem: (itemId: string) => Promise<MediaItem>;
+    getSeasons: (seriesId: string) => Promise<MediaItem[]>;
+    getEpisodes: (seriesId: string, seasonId?: string) => Promise<MediaItem[]>;
+    search: (query: string) => Promise<MediaItem[]>;
+  };
+  seerr: {
+    getDiscover: () => Promise<{
+      trending: SeerrItem[];
+      popularMovies: SeerrItem[];
+      popularTv: SeerrItem[];
+    }>;
+    search: (query: string) => Promise<SeerrItem[]>;
+    getDetail: (mediaType: 'movie' | 'tv', id: number) => Promise<SeerrDetail>;
+    createRequest: (payload: {
+      mediaType: 'movie' | 'tv';
+      mediaId: number;
+      seasons?: number[] | 'all';
+    }) => Promise<{ ok: boolean }>;
+    getRequests: () => Promise<SeerrRequestEntry[]>;
+  };
+  downloads: {
+    list: () => Promise<DownloadEntry[]>;
+    getDiskUsage: () => Promise<DiskUsageSummary>;
+    start: (payload: { itemId: string; quality: QualityProfile }) => Promise<DownloadEntry>;
+    pause: (downloadId: string) => Promise<void>;
+    resume: (downloadId: string) => Promise<void>;
+    cancel: (downloadId: string) => Promise<void>;
+    deleteLocal: (downloadId: string) => Promise<void>;
+    openFolder: (downloadId?: string) => Promise<void>;
+    onUpdated: (cb: (entries: DownloadEntry[]) => void) => () => void;
+  };
+  player: {
+    getState: () => Promise<PlayerState>;
+    playSolo: (payload: { itemId: string; allowStreamFallback?: boolean }) => Promise<void>;
+    togglePause: () => Promise<void>;
+    seek: (positionSec: number) => Promise<void>;
+    setAudioTrack: (trackId: number) => Promise<void>;
+    setSubTrack: (trackId: number | 'no') => Promise<void>;
+    stop: () => Promise<void>;
+    onStateChanged: (cb: (state: PlayerState) => void) => () => void;
+  };
+  syncPlay: {
+    getState: () => Promise<SyncPlayState>;
+    refreshGroups: () => Promise<SyncPlayGroupInfo[]>;
+    watchTogether: (payload: {
+      itemId: string;
+      allowStreamFallback?: boolean;
+      groupId?: string;
+    }) => Promise<SyncPlayState>;
+    joinGroup: (payload: {
+      groupId: string;
+      allowStreamFallback?: boolean;
+    }) => Promise<SyncPlayState>;
+    confirmStreamFallback: (itemId: string) => Promise<void>;
+    dismissMissingDownloadPrompt: () => Promise<void>;
+    leaveGroup: () => Promise<void>;
+    pause: () => Promise<void>;
+    unpause: () => Promise<void>;
+    seek: (positionSec: number) => Promise<void>;
+    onStateChanged: (cb: (state: SyncPlayState) => void) => () => void;
+  };
+  updates: {
+    getState: () => Promise<UpdateState>;
+    check: () => Promise<UpdateState>;
+    installNow: () => Promise<void>;
+    onStateChanged: (cb: (state: UpdateState) => void) => () => void;
+  };
+}
