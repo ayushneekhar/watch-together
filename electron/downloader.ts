@@ -9,6 +9,12 @@ import {
   sanitizeFilename,
 } from '../shared/download-utils';
 import { matchFileToLibrary } from '../shared/file-matcher';
+import {
+  WATCHED_THRESHOLD_RATIO,
+  computeWatchedCleanupSummary,
+  selectExpiredWatchedDownloads,
+  selectNextEpisodesToDownload,
+} from '../shared/smart-downloads';
 import type {
   DiskUsageSummary,
   DownloadEntry,
@@ -17,6 +23,7 @@ import type {
   MediaItem,
   QualityProfile,
   TranscoderHealth,
+  WatchedCleanupSummary,
 } from '../shared/types';
 import type { JellyfinClient } from './jellyfin';
 import type { AppStorage } from './storage';
@@ -43,6 +50,8 @@ export class DownloadManager extends EventEmitter {
   private retryTimers = new Map<string, NodeJS.Timeout>();
   private retryCounts = new Map<string, number>();
   private pumping = false;
+  private syncingDirtyProgress = false;
+  private runningSmartPass = false;
   private lastEmitMs = 0;
 
   constructor(
@@ -93,6 +102,309 @@ export class DownloadManager extends EventEmitter {
       }
     }
     return undefined;
+  }
+
+  countCompletedLocalFiles(): number {
+    let count = 0;
+    for (const entry of this.entries.values()) {
+      if (entry.status === 'completed' && fs.existsSync(entry.filePath)) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  /**
+   * Update local resume position / watched status on a downloaded or linked entry.
+   * When offline (or Jellyfin reporting fails), pass `markDirty: true` so the update is
+   * queued and automatically synced back to Jellyfin on reconnect.
+   */
+  updateLocalProgress(
+    itemId: string,
+    params: {
+      positionTicks: number;
+      runtimeTicks?: number;
+      played?: boolean;
+      markDirty: boolean;
+      nowMs?: number;
+    },
+  ): DownloadEntry | null {
+    const entry = this.findCompletedByItemId(itemId);
+    if (!entry) return null;
+
+    const now = params.nowMs ?? Date.now();
+    const safeTicks = Math.max(0, Math.round(params.positionTicks));
+    const effRuntime =
+      params.runtimeTicks && params.runtimeTicks > 0
+        ? params.runtimeTicks
+        : (entry.runtimeTicks ?? 0);
+
+    if (effRuntime > 0 && !entry.runtimeTicks) {
+      entry.runtimeTicks = effRuntime;
+    }
+
+    const reachedEnd =
+      params.played === true ||
+      (effRuntime > 0 && safeTicks / effRuntime >= WATCHED_THRESHOLD_RATIO);
+
+    entry.resumePositionTicks = safeTicks;
+    if (reachedEnd) {
+      entry.played = true;
+      entry.watchedAt = entry.watchedAt ?? now;
+    }
+    entry.resumeDirty = params.markDirty;
+    entry.updatedAt = now;
+    this.persistAndEmit(true);
+    return entry;
+  }
+
+  getDirtyProgressEntries(): DownloadEntry[] {
+    return Array.from(this.entries.values()).filter(
+      (e) => e.resumeDirty === true && typeof e.resumePositionTicks === 'number',
+    );
+  }
+
+  /**
+   * Flush queued offline watch progress (`resumeDirty`) back to Jellyfin.
+   */
+  async syncDirtyProgress(): Promise<{ synced: number; failed: number }> {
+    if (this.syncingDirtyProgress || !this.jellyfin.getAccessToken()) {
+      return { synced: 0, failed: 0 };
+    }
+    const dirty = this.getDirtyProgressEntries();
+    if (dirty.length === 0) return { synced: 0, failed: 0 };
+
+    this.syncingDirtyProgress = true;
+    let synced = 0;
+    let failed = 0;
+
+    try {
+      for (const entry of dirty) {
+        const snapshotTicks = entry.resumePositionTicks ?? 0;
+        const snapshotPlayed = Boolean(entry.played);
+        try {
+          await this.jellyfin.syncOfflineProgress({
+            itemId: entry.itemId,
+            mediaSourceId: entry.mediaSourceId,
+            positionTicks: snapshotTicks,
+            played: snapshotPlayed,
+          });
+          // Only clear dirty flag if playback hasn't advanced further during the sync request
+          const current = this.entries.get(entry.id);
+          if (current && current.resumePositionTicks === snapshotTicks) {
+            current.resumeDirty = false;
+            current.updatedAt = Date.now();
+          }
+          synced++;
+        } catch {
+          failed++;
+          // Likely still offline; stop early and retry on next reconnect
+          break;
+        }
+      }
+      if (synced > 0) {
+        this.persistAndEmit(true);
+      }
+    } finally {
+      this.syncingDirtyProgress = false;
+    }
+
+    return { synced, failed };
+  }
+
+  getWatchedCleanupSummary(): WatchedCleanupSummary {
+    const entries = this.list();
+    const base = computeWatchedCleanupSummary(entries);
+    // Use actual on-disk sizes when available for accurate GB reporting
+    let reclaimableBytes = 0;
+    for (const id of base.entryIds) {
+      const entry = this.entries.get(id);
+      if (!entry || entry.isLinked) continue;
+      reclaimableBytes += this.measureEntryDiskBytes(entry);
+    }
+    return {
+      ...base,
+      reclaimableBytes,
+    };
+  }
+
+  /**
+   * 1-click "Free up watched" cleanup. Strictly skips externally linked files (`isLinked: true`).
+   */
+  freeUpWatched(): { deletedCount: number; freedBytes: number } {
+    const summary = computeWatchedCleanupSummary(this.list());
+    let deletedCount = 0;
+    let freedBytes = 0;
+
+    for (const id of summary.entryIds) {
+      const entry = this.entries.get(id);
+      if (!entry || entry.isLinked === true) continue;
+      freedBytes += this.measureEntryDiskBytes(entry);
+      this.deleteLocal(id);
+      deletedCount++;
+    }
+
+    return { deletedCount, freedBytes };
+  }
+
+  /**
+   * Pull latest watched flags & seriesId from Jellyfin for local copies
+   * (without overwriting unsynced local `resumeDirty` progress).
+   */
+  async syncWatchedStatusFromJellyfin(nowMs = Date.now()): Promise<boolean> {
+    if (!this.jellyfin.getAccessToken()) return false;
+    const completed = Array.from(this.entries.values()).filter((e) => e.status === 'completed');
+    if (completed.length === 0) return false;
+
+    const itemIds = completed.map((e) => e.itemId);
+    let remoteItems: MediaItem[];
+    try {
+      remoteItems = await this.jellyfin.getItemsByIds(itemIds);
+    } catch {
+      return false;
+    }
+
+    const remoteById = new Map(remoteItems.map((i) => [i.id, i]));
+    let changed = false;
+
+    for (const entry of completed) {
+      const remote = remoteById.get(entry.itemId);
+      if (!remote) continue;
+
+      if (remote.seriesId && !entry.seriesId) {
+        entry.seriesId = remote.seriesId;
+        changed = true;
+      }
+      if (remote.runtimeTicks && !entry.runtimeTicks) {
+        entry.runtimeTicks = remote.runtimeTicks;
+        changed = true;
+      }
+      if (entry.resumeDirty) {
+        // Keep local offline progress until it has been pushed to Jellyfin
+        continue;
+      }
+      if (remote.played && !entry.played) {
+        entry.played = true;
+        entry.watchedAt = entry.watchedAt ?? nowMs;
+        changed = true;
+      } else if (remote.played === false && entry.played) {
+        entry.played = false;
+        entry.watchedAt = undefined;
+        changed = true;
+      }
+      if (
+        typeof remote.playbackPositionTicks === 'number' &&
+        remote.playbackPositionTicks !== entry.resumePositionTicks
+      ) {
+        entry.resumePositionTicks = remote.playbackPositionTicks;
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this.persistAndEmit(true);
+    }
+    return changed;
+  }
+
+  /**
+   * Smart Downloads pass:
+   * 1. Sync watched state from Jellyfin (when online).
+   * 2. Auto-delete watched app-managed downloads older than `smartDownloadsAutoDeleteDays`
+   *    (strictly skipping externally linked files `isLinked: true`).
+   * 3. Queue the next N (`smartDownloadsKeepNext`) unwatched episodes for series with local episodes.
+   */
+  async runSmartDownloadsPass(
+    nowMs = Date.now(),
+  ): Promise<{ queuedCount: number; deletedCount: number; freedBytes: number }> {
+    if (this.runningSmartPass) {
+      return { queuedCount: 0, deletedCount: 0, freedBytes: 0 };
+    }
+    this.runningSmartPass = true;
+    let queuedCount = 0;
+    let deletedCount = 0;
+    let freedBytes = 0;
+
+    try {
+      await this.syncWatchedStatusFromJellyfin(nowMs).catch(() => {});
+
+      const settings = this.storage.getSettings();
+      if (!settings.smartDownloadsEnabled) {
+        return { queuedCount: 0, deletedCount: 0, freedBytes: 0 };
+      }
+
+      // 1. Auto-delete expired watched downloads (NEVER deleting isLinked: true)
+      const expired = selectExpiredWatchedDownloads(
+        this.list(),
+        settings.smartDownloadsAutoDeleteDays,
+        nowMs,
+      );
+      for (const entry of expired) {
+        if (entry.isLinked === true) continue;
+        freedBytes += this.measureEntryDiskBytes(entry);
+        this.deleteLocal(entry.id);
+        deletedCount++;
+      }
+
+      // 2. Keep next N unwatched episodes downloaded for series the user has local episodes of
+      if (this.jellyfin.getAccessToken() && settings.smartDownloadsKeepNext > 0) {
+        const seriesIds = new Set<string>();
+        for (const entry of this.entries.values()) {
+          if (entry.itemType === 'Episode' && entry.seriesId && entry.status === 'completed') {
+            seriesIds.add(entry.seriesId);
+          }
+        }
+
+        for (const seriesId of seriesIds) {
+          let seriesEpisodes: MediaItem[];
+          try {
+            seriesEpisodes = await this.jellyfin.getEpisodes(seriesId);
+          } catch {
+            continue;
+          }
+          const toQueue = selectNextEpisodesToDownload({
+            seriesEpisodes,
+            existingEntries: this.list(),
+            keepNextCount: settings.smartDownloadsKeepNext,
+          });
+          for (const ep of toQueue) {
+            try {
+              await this.startDownload(ep.id, settings.defaultQuality);
+              queuedCount++;
+            } catch {
+              // skip individual failure
+            }
+          }
+        }
+      }
+    } finally {
+      this.runningSmartPass = false;
+    }
+
+    return { queuedCount, deletedCount, freedBytes };
+  }
+
+  private measureEntryDiskBytes(entry: DownloadEntry): number {
+    let bytes = 0;
+    if (entry.filePath && fs.existsSync(entry.filePath)) {
+      try {
+        bytes += fs.statSync(entry.filePath).size;
+      } catch {
+        bytes += entry.totalBytes || 0;
+      }
+    } else {
+      bytes += entry.totalBytes || 0;
+    }
+    for (const sub of entry.subtitles || []) {
+      if (sub.filePath && fs.existsSync(sub.filePath)) {
+        try {
+          bytes += fs.statSync(sub.filePath).size;
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return bytes;
   }
 
   getDiskUsage(): DiskUsageSummary {
@@ -213,11 +525,16 @@ export class DownloadManager extends EventEmitter {
       title: item.name,
       subtitle,
       itemType: item.type,
+      seriesId: item.seriesId,
       seriesName: item.seriesName,
       seasonNumber: item.parentIndexNumber,
       episodeNumber: item.indexNumber,
       posterUrl: item.posterUrl,
       runtimeTicks: item.runtimeTicks,
+      resumePositionTicks: item.playbackPositionTicks ?? 0,
+      resumeDirty: false,
+      played: item.played ?? false,
+      watchedAt: item.played ? now : undefined,
       quality,
       status: 'queued',
       downloadedBytes: 0,
@@ -366,11 +683,16 @@ export class DownloadManager extends EventEmitter {
       title: item.name,
       subtitle,
       itemType: item.type,
+      seriesId: item.seriesId,
       seriesName: item.seriesName,
       seasonNumber: item.parentIndexNumber,
       episodeNumber: item.indexNumber,
       posterUrl: item.posterUrl,
       runtimeTicks: item.runtimeTicks,
+      resumePositionTicks: item.playbackPositionTicks ?? 0,
+      resumeDirty: false,
+      played: item.played ?? false,
+      watchedAt: item.played ? now : undefined,
       quality: 'original',
       status: 'completed',
       downloadedBytes: st.size,

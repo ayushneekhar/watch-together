@@ -1,14 +1,18 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Check,
   Compass,
   Download,
   Home,
   Loader2,
   Play,
+  RefreshCw,
   Settings,
   Users,
+  WifiOff,
 } from 'lucide-react';
 import { getPartnerCopy } from '../shared/partner';
+import { formatDisplayName, getRoomLocalCopyBadge } from '../shared/syncplay-enrichment';
 import type {
   AppSettings,
   AuthSession,
@@ -25,6 +29,7 @@ import { HomeView } from './components/HomeView';
 import { ItemDetailModal } from './components/ItemDetailModal';
 import { LoginView } from './components/LoginView';
 import { MissingDownloadModal } from './components/MissingDownloadModal';
+import { OfflineLibraryView } from './components/OfflineLibraryView';
 import { SettingsView } from './components/SettingsView';
 import { SyncPlayBar } from './components/SyncPlayBar';
 
@@ -50,6 +55,7 @@ const EMPTY_PLAYER: PlayerState = {
 
 const EMPTY_SYNCPLAY: SyncPlayState = {
   connected: false,
+  reconnecting: false,
   inGroup: false,
   groupId: null,
   groupName: null,
@@ -78,6 +84,7 @@ export const App: React.FC = () => {
   const [syncPlay, setSyncPlay] = useState<SyncPlayState>(EMPTY_SYNCPLAY);
   const [updateState, setUpdateState] = useState<UpdateState>({ status: 'idle' });
   const [selectedItem, setSelectedItem] = useState<MediaItem | null>(null);
+  const [reconnectingSession, setReconnectingSession] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
   const showToast = (msg: string) => {
@@ -112,6 +119,14 @@ export const App: React.FC = () => {
     };
     void init();
 
+    const unsubSession = window.watchTogether.auth.onSessionChanged((nextSession) => {
+      setSession((prev) => {
+        if (prev?.offline && nextSession && !nextSession.offline) {
+          showToast('Back online — synced with Jellyfin');
+        }
+        return nextSession;
+      });
+    });
     const unsubDl = window.watchTogether.downloads.onUpdated(setDownloads);
     const unsubPlayer = window.watchTogether.player.onStateChanged(setPlayer);
     const unsubSync = window.watchTogether.syncPlay.onStateChanged(setSyncPlay);
@@ -119,12 +134,33 @@ export const App: React.FC = () => {
 
     return () => {
       active = false;
+      unsubSession();
       unsubDl();
       unsubPlayer();
       unsubSync();
       unsubUpdate();
     };
   }, []);
+
+  const handleReconnect = async () => {
+    setReconnectingSession(true);
+    try {
+      const next = await window.watchTogether.auth.reconnect();
+      if (!next) {
+        setSession(null);
+      } else if (!next.offline) {
+        setSession(next);
+        showToast('Back online — synced with Jellyfin');
+      } else {
+        setSession(next);
+        showToast('Still offline — check Wi-Fi or Tailscale');
+      }
+    } catch {
+      showToast('Could not reach server yet');
+    } finally {
+      setReconnectingSession(false);
+    }
+  };
 
   const handleStartDownload = async (itemId: string, quality: QualityProfile) => {
     await window.watchTogether.downloads.start({ itemId, quality });
@@ -190,7 +226,11 @@ export const App: React.FC = () => {
     (d) => d.status === 'queued' || d.status === 'transcoding' || d.status === 'downloading',
   ).length;
 
-  const openRoomToJoin = !syncPlay.inGroup ? syncPlay.availableGroups[0] : undefined;
+  const isOffline = Boolean(session.offline);
+  const openRoomToJoin = !isOffline && !syncPlay.inGroup ? syncPlay.availableGroups[0] : undefined;
+  const openRoomLocalBadge = openRoomToJoin
+    ? getRoomLocalCopyBadge(openRoomToJoin.currentItemId, downloads)
+    : null;
   const partner = getPartnerCopy(session.username);
   const isMac = window.watchTogether.platform === 'darwin';
 
@@ -245,15 +285,27 @@ export const App: React.FC = () => {
               <span className="truncate font-medium text-[#F5F5F5]">{session.username}</span>
               <span
                 className={`inline-flex items-center gap-1.5 text-[10px] ${
-                  syncPlay.connected ? 'text-[#3DDC97]' : 'text-[#777777]'
+                  syncPlay.reconnecting
+                    ? 'text-[#E6C56B]'
+                    : syncPlay.connected && !isOffline
+                      ? 'text-[#3DDC97]'
+                      : 'text-[#777777]'
                 }`}
               >
                 <span
                   className={`h-1.5 w-1.5 rounded-full ${
-                    syncPlay.connected ? 'bg-[#3DDC97]' : 'bg-[#555555]'
+                    syncPlay.reconnecting
+                      ? 'bg-[#E6C56B]'
+                      : syncPlay.connected && !isOffline
+                        ? 'bg-[#3DDC97]'
+                        : 'bg-[#555555]'
                   }`}
                 />
-                {syncPlay.connected ? 'Synced' : 'Offline'}
+                {syncPlay.reconnecting
+                  ? 'Reconnecting'
+                  : syncPlay.connected && !isOffline
+                    ? 'Synced'
+                    : 'Offline'}
               </span>
             </div>
             <div className="mt-0.5 truncate text-[11px] text-[#666666]">{session.serverName}</div>
@@ -264,20 +316,76 @@ export const App: React.FC = () => {
         <div className="flex min-w-0 flex-1 flex-col bg-black">
           {/* Full-width draggable top window bar */}
           <div className="titlebar-drag flex h-10 shrink-0 items-center justify-end border-b border-[#141414] bg-black px-5">
-            <span className="text-[11px] text-[#555555]">{session.serverName}</span>
+            <span className="text-[11px] text-[#555555]">
+              {isOffline ? `${session.serverName} · Offline` : session.serverName}
+            </span>
           </div>
 
-          {/* Open SyncPlay room banner (auto-discovered!) */}
+          {/* Compact offline bar on non-home tabs */}
+          {isOffline && tab !== 'home' && (
+            <div className="flex items-center justify-between gap-4 border-b border-[#242424] bg-[#141414] px-6 py-2">
+              <div className="flex items-center gap-2 text-xs text-[#CCCCCC]">
+                <WifiOff className="h-3.5 w-3.5 text-[#9A9A9A]" />
+                <span>Offline mode — local files play normally and progress syncs on reconnect.</span>
+              </div>
+              <button
+                type="button"
+                disabled={reconnectingSession}
+                onClick={() => void handleReconnect()}
+                className="flex shrink-0 items-center gap-1.5 rounded-lg border border-[#3DDC97]/50 bg-[#0D261B] px-3 py-1 text-xs font-medium text-[#3DDC97] hover:bg-[#133526] disabled:opacity-50"
+              >
+                {reconnectingSession ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3 w-3" />
+                )}
+                Reconnect
+              </button>
+            </div>
+          )}
+
+          {/* Enriched in-app SyncPlay room banner (no desktop notifications) */}
           {openRoomToJoin && (
             <div className="flex items-center justify-between gap-4 border-b border-[#1E3B2E] bg-[#0D261B] px-6 py-2.5">
-              <div className="flex items-center gap-2.5 text-xs">
-                <Users className="h-4 w-4 text-[#3DDC97]" />
-                <span className="font-medium text-[#F5F5F5]">
-                  {openRoomToJoin.participants.length > 0
-                    ? `${openRoomToJoin.participants.join(', ')} is in "${openRoomToJoin.groupName}"`
-                    : `Room "${openRoomToJoin.groupName}" is open`}
-                </span>
-                <span className="text-[#9A9A9A]">· {openRoomToJoin.state}</span>
+              <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
+                <Users className="h-4 w-4 shrink-0 text-[#3DDC97]" />
+                {openRoomToJoin.currentItemTitle ? (
+                  <span className="truncate text-[#CCCCCC]">
+                    <span className="font-medium text-[#F5F5F5]">
+                      {openRoomToJoin.watchingUser ||
+                        formatDisplayName(openRoomToJoin.participants[0]) ||
+                        partner.partnerName ||
+                        'Partner'}
+                    </span>{' '}
+                    is watching{' '}
+                    <span className="font-semibold text-[#F5F5F5]">
+                      {openRoomToJoin.currentItemTitle}
+                    </span>
+                  </span>
+                ) : (
+                  <span className="truncate font-medium text-[#F5F5F5]">
+                    {openRoomToJoin.participants.length > 0
+                      ? `${openRoomToJoin.participants.map(formatDisplayName).join(', ')} is in "${openRoomToJoin.groupName}"`
+                      : `Room "${openRoomToJoin.groupName}" is open`}
+                  </span>
+                )}
+                <span className="shrink-0 text-[#9A9A9A]">· {openRoomToJoin.state}</span>
+                {openRoomLocalBadge && (
+                  <span
+                    className={`inline-flex shrink-0 items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-medium ${
+                      openRoomLocalBadge.kind === 'ready'
+                        ? 'border-[#3DDC97]/40 bg-black/50 text-[#3DDC97]'
+                        : 'border-[#2C2C2C] bg-black/60 text-[#CCCCCC]'
+                    }`}
+                  >
+                    {openRoomLocalBadge.kind === 'ready' ? (
+                      <Check className="h-2.5 w-2.5" />
+                    ) : (
+                      <Loader2 className="h-2.5 w-2.5 animate-spin text-[#3DDC97]" />
+                    )}
+                    {openRoomLocalBadge.label}
+                  </span>
+                )}
               </div>
               <button
                 type="button"
@@ -286,7 +394,7 @@ export const App: React.FC = () => {
                     groupId: openRoomToJoin.groupId,
                   })
                 }
-                className="rounded-lg bg-[#3DDC97] px-3 py-1 text-xs font-semibold text-black hover:bg-[#2EC584]"
+                className="shrink-0 rounded-lg bg-[#3DDC97] px-3 py-1 text-xs font-semibold text-black hover:bg-[#2EC584]"
               >
                 Join Room
               </button>
@@ -294,20 +402,45 @@ export const App: React.FC = () => {
           )}
 
           <main className="min-h-0 flex-1 overflow-y-auto px-7 pt-5">
-            {tab === 'home' && (
-              <HomeView
-                downloads={downloads}
-                subtitle={partner.librarySubtitle}
-                seerrConnected={session.seerrConnected}
-                onSelectItem={setSelectedItem}
-              />
-            )}
-            {tab === 'discover' && <DiscoverView seerrConnected={session.seerrConnected} />}
+            {tab === 'home' &&
+              (isOffline ? (
+                <OfflineLibraryView
+                  downloads={downloads}
+                  serverUrl={session.serverUrl}
+                  serverName={session.serverName}
+                  reconnecting={reconnectingSession}
+                  onReconnect={handleReconnect}
+                  onPlaySolo={(id) => handlePlaySolo(id, false)}
+                />
+              ) : (
+                <HomeView
+                  downloads={downloads}
+                  subtitle={partner.librarySubtitle}
+                  seerrConnected={session.seerrConnected}
+                  onSelectItem={setSelectedItem}
+                />
+              ))}
+            {tab === 'discover' &&
+              (isOffline ? (
+                <div className="rounded-xl border border-[#242424] bg-[#141414] p-10 text-center">
+                  <WifiOff className="mx-auto h-7 w-7 text-[#555555]" />
+                  <p className="mt-3 text-sm font-medium text-[#CCCCCC]">
+                    Discover requires a server connection
+                  </p>
+                  <p className="mt-1 text-xs text-[#777777]">
+                    Reconnect to browse and request movies or shows, or watch your local files in
+                    Offline Library.
+                  </p>
+                </div>
+              ) : (
+                <DiscoverView seerrConnected={session.seerrConnected} />
+              ))}
             {tab === 'downloads' && (
               <DownloadsView
                 downloads={downloads}
                 subtitle={partner.downloadsSubtitle}
                 watchButtonLabel={partner.watchButtonLabel}
+                offline={isOffline}
                 onPlaySolo={(id) => handlePlaySolo(id, false)}
                 onWatchTogether={handleWatchTogether}
                 onToast={showToast}
@@ -328,7 +461,7 @@ export const App: React.FC = () => {
       </div>
 
       {/* Bottom Now Playing / SyncPlay Dock */}
-      <SyncPlayBar player={player} syncPlay={syncPlay} />
+      <SyncPlayBar player={player} syncPlay={syncPlay} downloads={downloads} />
 
       {/* Item Detail Modal */}
       {selectedItem && (

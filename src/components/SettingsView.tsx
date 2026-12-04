@@ -164,6 +164,84 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             className="h-4 w-4 accent-[#3DDC97]"
           />
         </label>
+
+        {/* Smart Downloads */}
+        <div className="rounded-lg border border-[#242424] bg-black px-3.5 py-3">
+          <label className="flex cursor-pointer items-center justify-between gap-4">
+            <div>
+              <div className="text-xs font-medium text-[#F5F5F5]">Smart Downloads</div>
+              <div className="text-[11px] text-[#777777]">
+                Keep the next {settings.smartDownloadsKeepNext} unwatched episode
+                {settings.smartDownloadsKeepNext === 1 ? '' : 's'} downloaded, and{' '}
+                {settings.smartDownloadsAutoDeleteDays > 0
+                  ? `auto-delete watched downloads after ${settings.smartDownloadsAutoDeleteDays} day${settings.smartDownloadsAutoDeleteDays === 1 ? '' : 's'}`
+                  : 'keep watched downloads indefinitely'}
+                . Externally linked files are never deleted.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.smartDownloadsEnabled}
+              onChange={(e) => void updatePatch({ smartDownloadsEnabled: e.target.checked })}
+              className="h-4 w-4 shrink-0 accent-[#3DDC97]"
+            />
+          </label>
+
+          {settings.smartDownloadsEnabled && (
+            <div className="mt-3 grid grid-cols-1 gap-3 border-t border-[#1C1C1C] pt-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-[11px] text-[#888888]">
+                  Keep next unwatched episodes
+                </label>
+                <div className="flex gap-1.5">
+                  {[1, 2, 3, 5].map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      onClick={() => void updatePatch({ smartDownloadsKeepNext: n })}
+                      className={`flex-1 rounded-md border px-2 py-1 text-xs font-medium tabular-nums transition-colors ${
+                        settings.smartDownloadsKeepNext === n
+                          ? 'border-[#3DDC97] bg-[#0D261B] text-[#3DDC97]'
+                          : 'border-[#242424] bg-[#141414] text-[#9A9A9A] hover:text-[#F5F5F5]'
+                      }`}
+                    >
+                      {n}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-[11px] text-[#888888]">
+                  Auto-delete watched after
+                </label>
+                <div className="flex gap-1.5">
+                  {[
+                    { days: 1, label: '1d' },
+                    { days: 3, label: '3d' },
+                    { days: 7, label: '7d' },
+                    { days: 0, label: 'Off' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.days}
+                      type="button"
+                      onClick={() =>
+                        void updatePatch({ smartDownloadsAutoDeleteDays: opt.days })
+                      }
+                      className={`flex-1 rounded-md border px-2 py-1 text-xs font-medium tabular-nums transition-colors ${
+                        settings.smartDownloadsAutoDeleteDays === opt.days
+                          ? 'border-[#3DDC97] bg-[#0D261B] text-[#3DDC97]'
+                          : 'border-[#242424] bg-[#141414] text-[#9A9A9A] hover:text-[#F5F5F5]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
       </section>
 
       {/* Connection health */}

@@ -2,6 +2,7 @@ import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } from 'electro
 import { autoUpdater } from 'electron-updater';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isJellyfinAuthError, resolveStartupSession } from '../shared/offline-mode';
 import type {
   AppSettings,
   AuthSession,
@@ -28,6 +29,65 @@ let syncPlay: SyncPlayManager;
 
 let currentSession: AuthSession | null = null;
 let updateState: UpdateState = { status: 'idle' };
+let offlineReconnectTimer: NodeJS.Timeout | null = null;
+let smartDownloadsTimer: NodeJS.Timeout | null = null;
+let reconnectingSession = false;
+
+function stopOfflineReconnectTimer(): void {
+  if (offlineReconnectTimer) {
+    clearInterval(offlineReconnectTimer);
+    offlineReconnectTimer = null;
+  }
+}
+
+function stopSmartDownloadsTimer(): void {
+  if (smartDownloadsTimer) {
+    clearInterval(smartDownloadsTimer);
+    smartDownloadsTimer = null;
+  }
+}
+
+function startSmartDownloadsLoop(): void {
+  stopSmartDownloadsTimer();
+  // Run once shortly after coming online (syncs watched flags + runs Smart Downloads if enabled)
+  setTimeout(() => {
+    if (currentSession && !currentSession.offline) {
+      void downloads.runSmartDownloadsPass().catch(() => {});
+    }
+  }, 5_000);
+
+  smartDownloadsTimer = setInterval(() => {
+    if (currentSession && !currentSession.offline) {
+      void downloads.runSmartDownloadsPass().catch(() => {});
+    }
+  }, 30 * 60_000);
+}
+
+function startOnlineServices(): void {
+  stopOfflineReconnectTimer();
+  syncPlay.start();
+  downloads.resumePendingOnStartup();
+  void downloads.syncDirtyProgress().catch(() => {});
+  startSmartDownloadsLoop();
+}
+
+function startOfflineReconnectTimer(): void {
+  if (offlineReconnectTimer) return;
+  offlineReconnectTimer = setInterval(() => {
+    if (!currentSession?.offline) {
+      stopOfflineReconnectTimer();
+      return;
+    }
+    void reconnectSession().catch(() => {});
+  }, 15_000);
+}
+
+function setCurrentSession(next: AuthSession | null, notifyRenderer = false): void {
+  currentSession = next;
+  if (notifyRenderer) {
+    sendToRenderer('auth:session', next);
+  }
+}
 
 function sendToRenderer(channel: string, payload: unknown): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -165,8 +225,20 @@ async function restoreSession(): Promise<AuthSession | null> {
     return currentSession;
   }
 
+  const completedLocalCount = downloads.countCompletedLocalFiles();
+
   if (!secrets.jellyfinToken) {
-    return null;
+    const fallback = resolveStartupSession({
+      secrets,
+      settings,
+      completedLocalCount,
+      meResult: { ok: false, isAuthError: false },
+    });
+    setCurrentSession(fallback, false);
+    if (fallback?.offline) {
+      startOfflineReconnectTimer();
+    }
+    return fallback;
   }
 
   jellyfin.configure({
@@ -183,21 +255,59 @@ async function restoreSession(): Promise<AuthSession | null> {
   try {
     const me = await jellyfin.getMe();
     const seerrOk = await seerr.checkSession();
-    currentSession = {
-      serverUrl: settings.jellyfinUrl,
-      seerrUrl: settings.seerrUrl,
-      transcoderUrl: settings.transcoderUrl,
-      userId: me.userId,
-      username: me.username,
-      serverName: me.serverName,
-      seerrConnected: seerrOk,
-      canDownload: me.canDownload,
-    };
-    syncPlay.start();
-    downloads.resumePendingOnStartup();
-    return currentSession;
-  } catch {
-    return null;
+    const online = resolveStartupSession({
+      secrets,
+      settings,
+      completedLocalCount,
+      meResult: { ok: true, me, seerrConnected: seerrOk },
+    });
+    setCurrentSession(online, false);
+    if (online) {
+      // Keep cached user/server identity fresh for future offline boots
+      if (secrets.username !== me.username || secrets.serverName !== me.serverName) {
+        storage.saveSecrets({
+          ...secrets,
+          userId: me.userId,
+          username: me.username,
+          serverName: me.serverName,
+        });
+      }
+      startOnlineServices();
+    }
+    return online;
+  } catch (err) {
+    const fallback = resolveStartupSession({
+      secrets,
+      settings,
+      completedLocalCount,
+      meResult: { ok: false, isAuthError: isJellyfinAuthError(err) },
+    });
+    setCurrentSession(fallback, false);
+    if (fallback?.offline) {
+      startOfflineReconnectTimer();
+    }
+    return fallback;
+  }
+}
+
+async function reconnectSession(): Promise<AuthSession | null> {
+  if (reconnectingSession) return currentSession;
+  reconnectingSession = true;
+  const wasOffline = Boolean(currentSession?.offline);
+  try {
+    const next = await restoreSession();
+    if (!next && wasOffline) {
+      // Token explicitly rejected (401/403) once server became reachable
+      setCurrentSession(null, true);
+      stopOfflineReconnectTimer();
+      return null;
+    }
+    if (next && !next.offline && wasOffline) {
+      setCurrentSession(next, true);
+    }
+    return next;
+  } finally {
+    reconnectingSession = false;
   }
 }
 
@@ -206,6 +316,8 @@ function registerIpcHandlers(): void {
     if (currentSession) return currentSession;
     return restoreSession();
   });
+
+  ipcMain.handle('auth:reconnect', async () => reconnectSession());
 
   ipcMain.handle(
     'auth:login',
@@ -262,18 +374,20 @@ function registerIpcHandlers(): void {
         serverName: jfAuth.serverName,
         seerrConnected,
         canDownload: jfAuth.canDownload,
+        offline: false,
       };
 
-      syncPlay.start();
-      downloads.resumePendingOnStartup();
+      startOnlineServices();
       return currentSession;
     },
   );
 
   ipcMain.handle('auth:logout', async () => {
+    stopOfflineReconnectTimer();
+    stopSmartDownloadsTimer();
     await syncPlay.stop();
     storage.clearAuthSecrets();
-    currentSession = null;
+    setCurrentSession(null, false);
   });
 
   ipcMain.handle('settings:get', () => storage.getSettings());
@@ -281,6 +395,16 @@ function registerIpcHandlers(): void {
     const next = storage.updateSettings(patch);
     if (patch.seerrUrl) {
       seerr.configure({ baseUrl: next.seerrUrl, sessionCookie: seerr.getSessionCookie() });
+    }
+    if (
+      currentSession &&
+      !currentSession.offline &&
+      next.smartDownloadsEnabled &&
+      (patch.smartDownloadsEnabled !== undefined ||
+        patch.smartDownloadsKeepNext !== undefined ||
+        patch.smartDownloadsAutoDeleteDays !== undefined)
+    ) {
+      void downloads.runSmartDownloadsPass().catch(() => {});
     }
     return next;
   });
@@ -401,6 +525,9 @@ function registerIpcHandlers(): void {
     fs.mkdirSync(dir, { recursive: true });
     await shell.openPath(dir);
   });
+  ipcMain.handle('downloads:getWatchedCleanupSummary', () => downloads.getWatchedCleanupSummary());
+  ipcMain.handle('downloads:freeUpWatched', () => downloads.freeUpWatched());
+  ipcMain.handle('downloads:runSmartDownloadsNow', () => downloads.runSmartDownloadsPass());
 
   // Player
   ipcMain.handle('player:getState', () => mpv.getState());
@@ -579,6 +706,8 @@ if (!gotLock) {
     if (quitting) return;
     quitting = true;
     e.preventDefault();
+    stopOfflineReconnectTimer();
+    stopSmartDownloadsTimer();
     downloads?.shutdown();
     void (syncPlay ? syncPlay.stop() : Promise.resolve()).finally(() => {
       app.exit(0);

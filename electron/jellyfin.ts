@@ -1,8 +1,10 @@
+import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
 import WebSocket from 'ws';
 import type { SyncPlayServerCommand } from '../shared/syncplay-engine';
+import type { RawJellyfinSession } from '../shared/syncplay-enrichment';
 import type {
   HomeData,
   MediaItem,
@@ -11,6 +13,17 @@ import type {
   SyncPlayGroupState,
   SyncPlayQueueItem,
 } from '../shared/types';
+
+export class JellyfinHttpError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly endpoint: string,
+    detail: string,
+  ) {
+    super(`Jellyfin HTTP ${status} on ${endpoint}: ${detail}`);
+    this.name = 'JellyfinHttpError';
+  }
+}
 
 export interface JellyfinAuthResult {
   accessToken: string;
@@ -128,6 +141,7 @@ export class JellyfinClient extends EventEmitter {
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempt = 0;
   private shouldReconnect = false;
+  private wasConnectedOnce = false;
   public wsConnected = false;
   private cachedSpeedTest: { mbps: number; measuredAt: number } | null = null;
 
@@ -198,7 +212,7 @@ export class JellyfinClient extends EventEmitter {
 
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
-      throw new Error(`Jellyfin HTTP ${res.status} on ${endpoint}: ${errText.slice(0, 200)}`);
+      throw new JellyfinHttpError(res.status, endpoint, errText.slice(0, 200));
     }
 
     if (opts.expectVoid || res.status === 204) {
@@ -319,6 +333,63 @@ export class JellyfinClient extends EventEmitter {
       { timeoutMs: 25_000 },
     );
     return (res.Items || []).map((i) => this.mapItem(i));
+  }
+
+  async getItemsByIds(itemIds: string[]): Promise<MediaItem[]> {
+    const cleanIds = Array.from(new Set(itemIds.filter(Boolean)));
+    if (cleanIds.length === 0 || !this.userId) return [];
+    const uid = encodeURIComponent(this.userId);
+    const results: MediaItem[] = [];
+    // Batch in chunks of 50 to keep URL lengths safe
+    for (let i = 0; i < cleanIds.length; i += 50) {
+      const chunk = cleanIds.slice(i, i + 50);
+      const res = await this.request<{ Items: RawBaseItem[] }>(
+        `/Users/${uid}/Items?Ids=${encodeURIComponent(chunk.join(','))}&Fields=MediaSources`,
+        {},
+        { timeoutMs: 12_000 },
+      );
+      for (const raw of res.Items || []) {
+        results.push(this.mapItem(raw));
+      }
+    }
+    return results;
+  }
+
+  async getSessions(): Promise<RawJellyfinSession[]> {
+    const list = await this.request<RawJellyfinSession[]>(
+      '/Sessions',
+      { method: 'GET' },
+      { timeoutMs: 5_000 },
+    );
+    return Array.isArray(list) ? list : [];
+  }
+
+  async markItemPlayed(itemId: string): Promise<void> {
+    if (!this.userId) return;
+    const uid = encodeURIComponent(this.userId);
+    await this.request(
+      `/Users/${uid}/PlayedItems/${encodeURIComponent(itemId)}`,
+      { method: 'POST' },
+      { expectVoid: true, timeoutMs: 8_000 },
+    );
+  }
+
+  async syncOfflineProgress(params: {
+    itemId: string;
+    mediaSourceId?: string;
+    positionTicks: number;
+    played: boolean;
+  }): Promise<void> {
+    const playSessionId = crypto.randomUUID();
+    await this.reportPlaybackStopped({
+      ItemId: params.itemId,
+      MediaSourceId: params.mediaSourceId,
+      PositionTicks: Math.max(0, Math.round(params.positionTicks)),
+      PlaySessionId: playSessionId,
+    });
+    if (params.played) {
+      await this.markItemPlayed(params.itemId);
+    }
   }
 
   getDownloadUrl(itemId: string): string {
@@ -579,6 +650,7 @@ export class JellyfinClient extends EventEmitter {
 
   disconnectWebSocket(): void {
     this.shouldReconnect = false;
+    this.wasConnectedOnce = false;
     this.clearTimers();
     if (this.ws) {
       try {
@@ -591,7 +663,7 @@ export class JellyfinClient extends EventEmitter {
     }
     if (this.wsConnected) {
       this.wsConnected = false;
-      this.emit('ws-state', false);
+      this.emit('ws-state', false, false);
     }
   }
 
@@ -616,9 +688,11 @@ export class JellyfinClient extends EventEmitter {
     this.ws = ws;
 
     ws.on('open', () => {
+      const isReconnect = this.wasConnectedOnce;
+      this.wasConnectedOnce = true;
       this.reconnectAttempt = 0;
       this.wsConnected = true;
-      this.emit('ws-state', true);
+      this.emit('ws-state', true, isReconnect);
       // Report basic capabilities so Jellyfin registers this session for SyncPlay WS dispatch
       void this.postSessionCapabilities().catch(() => {});
       this.startKeepAlive(30_000);
@@ -646,7 +720,7 @@ export class JellyfinClient extends EventEmitter {
       this.clearKeepAlive();
       if (this.wsConnected) {
         this.wsConnected = false;
-        this.emit('ws-state', false);
+        this.emit('ws-state', false, false);
       }
       this.scheduleReconnect();
     });

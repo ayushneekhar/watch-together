@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Check,
   FolderOpen,
   FolderSearch,
   HardDrive,
@@ -7,16 +8,19 @@ import {
   Pause,
   Play,
   RotateCcw,
+  Sparkles,
   Trash2,
   Unlink2,
   Users,
   X,
 } from 'lucide-react';
 import { estimateQualitySizeBytes, formatBytes, formatDuration } from '../../shared/format';
+import { computeWatchedCleanupSummary, isEntryWatched } from '../../shared/smart-downloads';
 import type {
   DiskUsageSummary,
   DownloadEntry,
   LocalFileMatchCandidate,
+  WatchedCleanupSummary,
 } from '../../shared/types';
 import { LinkFolderModal } from './LinkFolderModal';
 
@@ -24,6 +28,7 @@ interface DownloadsViewProps {
   downloads: DownloadEntry[];
   subtitle: string;
   watchButtonLabel: string;
+  offline?: boolean;
   onPlaySolo: (itemId: string) => Promise<void>;
   onWatchTogether: (itemId: string) => Promise<void>;
   onToast?: (msg: string) => void;
@@ -33,24 +38,53 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
   downloads,
   subtitle,
   watchButtonLabel,
+  offline = false,
   onPlaySolo,
   onWatchTogether,
   onToast,
 }) => {
   const [usage, setUsage] = useState<DiskUsageSummary | null>(null);
+  const [cleanupSummary, setCleanupSummary] = useState<WatchedCleanupSummary | null>(null);
+  const [freeingWatched, setFreeingWatched] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [scanResult, setScanResult] = useState<{
     folderPath: string;
     candidates: LocalFileMatchCandidate[];
   } | null>(null);
 
+  const fallbackCleanup = useMemo(() => computeWatchedCleanupSummary(downloads), [downloads]);
+  const effectiveCleanup = cleanupSummary ?? fallbackCleanup;
+
   const refreshUsage = () => {
     void window.watchTogether.downloads.getDiskUsage().then(setUsage).catch(() => {});
+    void window.watchTogether.downloads
+      .getWatchedCleanupSummary()
+      .then(setCleanupSummary)
+      .catch(() => {});
   };
 
   useEffect(() => {
     refreshUsage();
   }, [downloads]);
+
+  const handleFreeUpWatched = async () => {
+    setFreeingWatched(true);
+    try {
+      const res = await window.watchTogether.downloads.freeUpWatched();
+      if (res.deletedCount > 0) {
+        onToast?.(
+          `Freed ${formatBytes(res.freedBytes)} (${res.deletedCount} watched download${res.deletedCount === 1 ? '' : 's'} removed)`,
+        );
+      } else {
+        onToast?.('No watched downloads to free up');
+      }
+      refreshUsage();
+    } catch (err) {
+      onToast?.(err instanceof Error ? err.message : 'Could not free up watched downloads');
+    } finally {
+      setFreeingWatched(false);
+    }
+  };
 
   const handleScanFolder = async () => {
     setScanning(true);
@@ -78,10 +112,28 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          {effectiveCleanup.count > 0 && (
+            <button
+              type="button"
+              disabled={freeingWatched}
+              onClick={() => void handleFreeUpWatched()}
+              title="Delete watched downloads to free up disk space (externally linked files are never deleted)"
+              className="flex items-center gap-1.5 rounded-lg border border-[#2E2E2E] bg-[#141414] px-3.5 py-2 text-xs font-medium text-[#F5F5F5] hover:border-[#3DDC97] hover:text-[#3DDC97] disabled:opacity-50"
+            >
+              {freeingWatched ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#3DDC97]" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5 text-[#3DDC97]" />
+              )}
+              Free up watched ({formatBytes(effectiveCleanup.reclaimableBytes)})
+            </button>
+          )}
+
           <button
             type="button"
-            disabled={scanning}
+            disabled={scanning || offline}
             onClick={() => void handleScanFolder()}
+            title={offline ? 'Connect to server to match folder files' : undefined}
             className="flex items-center gap-1.5 rounded-lg border border-[#3DDC97]/60 bg-[#0D261B] px-3.5 py-2 text-xs font-medium text-[#3DDC97] hover:bg-[#133526] disabled:opacity-50"
           >
             {scanning ? (
@@ -250,7 +302,7 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
                 </div>
 
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="truncate text-sm font-medium text-[#F5F5F5]">
                       {entry.title}
                     </span>
@@ -261,6 +313,17 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
                     ) : (
                       <span className="rounded border border-[#2A2A2A] bg-black px-1.5 py-0.5 text-[10px] uppercase text-[#9A9A9A]">
                         {entry.quality}
+                      </span>
+                    )}
+                    {isEntryWatched(entry) && (
+                      <span className="inline-flex items-center gap-1 rounded border border-[#2A2A2A] bg-black px-1.5 py-0.5 text-[10px] text-[#9A9A9A]">
+                        <Check className="h-2.5 w-2.5 text-[#3DDC97]" />
+                        Watched
+                      </span>
+                    )}
+                    {entry.resumeDirty && (
+                      <span className="rounded border border-[#3DDC97]/30 bg-[#0D261B] px-1.5 py-0.5 text-[10px] text-[#3DDC97]">
+                        Sync pending
                       </span>
                     )}
                   </div>
@@ -274,18 +337,24 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
                 </div>
 
                 <div className="flex shrink-0 flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => void onWatchTogether(entry.itemId)}
-                    className="flex items-center gap-1.5 rounded-lg bg-[#3DDC97] px-3.5 py-2 text-xs font-semibold text-black hover:bg-[#2EC584]"
-                  >
-                    <Users className="h-3.5 w-3.5" />
-                    {watchButtonLabel}
-                  </button>
+                  {!offline && (
+                    <button
+                      type="button"
+                      onClick={() => void onWatchTogether(entry.itemId)}
+                      className="flex items-center gap-1.5 rounded-lg bg-[#3DDC97] px-3.5 py-2 text-xs font-semibold text-black hover:bg-[#2EC584]"
+                    >
+                      <Users className="h-3.5 w-3.5" />
+                      {watchButtonLabel}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => void onPlaySolo(entry.itemId)}
-                    className="flex items-center gap-1.5 rounded-lg border border-[#2E2E2E] bg-black px-3 py-2 text-xs font-medium text-[#F5F5F5] hover:border-[#3DDC97]"
+                    className={
+                      offline
+                        ? 'flex items-center gap-1.5 rounded-lg bg-[#3DDC97] px-3.5 py-2 text-xs font-semibold text-black hover:bg-[#2EC584]'
+                        : 'flex items-center gap-1.5 rounded-lg border border-[#2E2E2E] bg-black px-3 py-2 text-xs font-medium text-[#F5F5F5] hover:border-[#3DDC97]'
+                    }
                   >
                     <Play className="h-3.5 w-3.5 fill-current" />
                     Play

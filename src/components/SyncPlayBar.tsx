@@ -1,6 +1,8 @@
 import React from 'react';
 import {
   AudioLines,
+  Check,
+  Loader2,
   LogOut,
   Pause,
   Play,
@@ -9,19 +11,24 @@ import {
   Users,
 } from 'lucide-react';
 import { formatDuration } from '../../shared/format';
-import type { PlayerState, SyncPlayState } from '../../shared/types';
+import { getRoomLocalCopyBadge } from '../../shared/syncplay-enrichment';
+import type { DownloadEntry, PlayerState, SyncPlayState } from '../../shared/types';
 
 interface SyncPlayBarProps {
   player: PlayerState;
   syncPlay: SyncPlayState;
+  downloads: DownloadEntry[];
 }
 
-export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({ player, syncPlay }) => {
+export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({ player, syncPlay, downloads }) => {
   if (!player.running && !syncPlay.inGroup) return null;
 
   const audioTracks = player.tracks.filter((t) => t.type === 'audio');
   const subTracks = player.tracks.filter((t) => t.type === 'sub');
   const title = player.itemTitle || syncPlay.currentItemTitle || 'Waiting for media…';
+  const localCopyBadge = syncPlay.inGroup
+    ? getRoomLocalCopyBadge(syncPlay.currentItemId, downloads)
+    : null;
 
   const handleSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = Number(e.target.value);
@@ -37,11 +44,26 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({ player, syncPlay }) =>
         <div className="min-w-0 lg:w-72">
           <div className="flex items-center gap-2">
             <span className="truncate text-xs font-semibold text-[#F5F5F5]">{title}</span>
-            {player.sourceMode && (
+            {player.sourceMode ? (
               <span className="shrink-0 rounded border border-[#2C2C2C] bg-black px-1.5 py-0.5 text-[10px] uppercase text-[#3DDC97]">
-                {player.sourceMode}
+                {player.sourceMode === 'local' ? 'Local copy ready' : 'Stream'}
               </span>
-            )}
+            ) : localCopyBadge ? (
+              <span
+                className={`inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+                  localCopyBadge.kind === 'ready'
+                    ? 'border-[#3DDC97]/40 bg-[#0D261B] text-[#3DDC97]'
+                    : 'border-[#2C2C2C] bg-black text-[#CCCCCC]'
+                }`}
+              >
+                {localCopyBadge.kind === 'ready' ? (
+                  <Check className="h-2.5 w-2.5" />
+                ) : (
+                  <Loader2 className="h-2.5 w-2.5 animate-spin text-[#3DDC97]" />
+                )}
+                {localCopyBadge.label}
+              </span>
+            ) : null}
           </div>
           {syncPlay.inGroup ? (
             <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[#9A9A9A]">
@@ -51,11 +73,19 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({ player, syncPlay }) =>
                   ? syncPlay.participants.join(', ')
                   : syncPlay.groupName || 'Room'}
               </span>
-              <span className="tabular-nums text-[#777777]">
-                · {syncPlay.groupState}
-                {Math.abs(syncPlay.driftSec) > 0.01 && ` · drift ${syncPlay.driftSec > 0 ? '+' : ''}${syncPlay.driftSec.toFixed(2)}s`}
-                {player.speed !== 1.0 && ` (${player.speed.toFixed(2)}x)`}
-              </span>
+              {syncPlay.reconnecting ? (
+                <span className="inline-flex items-center gap-1 text-[#E6C56B]">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  Reconnecting…
+                </span>
+              ) : (
+                <span className="tabular-nums text-[#777777]">
+                  · {syncPlay.groupState}
+                  {Math.abs(syncPlay.driftSec) > 0.01 &&
+                    ` · drift ${syncPlay.driftSec > 0 ? '+' : ''}${syncPlay.driftSec.toFixed(2)}s`}
+                  {player.speed !== 1.0 && ` (${player.speed.toFixed(2)}x)`}
+                </span>
+              )}
             </div>
           ) : (
             <div className="mt-1 text-[11px] text-[#777777]">Solo playback in mpv</div>

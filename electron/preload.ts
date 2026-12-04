@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
+  AuthSession,
   DownloadEntry,
   PlayerState,
   SyncPlayState,
@@ -18,8 +19,10 @@ function subscribe<T>(channel: string, cb: (payload: T) => void): () => void {
 const api: WatchTogetherApi = {
   auth: {
     getSession: () => ipcRenderer.invoke('auth:getSession'),
+    reconnect: () => ipcRenderer.invoke('auth:reconnect'),
     login: (payload) => ipcRenderer.invoke('auth:login', payload),
     logout: () => ipcRenderer.invoke('auth:logout'),
+    onSessionChanged: (cb) => subscribe<AuthSession | null>('auth:session', cb),
   },
   settings: {
     get: () => ipcRenderer.invoke('settings:get'),
@@ -54,6 +57,9 @@ const api: WatchTogetherApi = {
     scanFolderForMatches: () => ipcRenderer.invoke('downloads:scanFolderForMatches'),
     linkMultiple: (links) => ipcRenderer.invoke('downloads:linkMultiple', links),
     openFolder: (downloadId) => ipcRenderer.invoke('downloads:openFolder', downloadId),
+    getWatchedCleanupSummary: () => ipcRenderer.invoke('downloads:getWatchedCleanupSummary'),
+    freeUpWatched: () => ipcRenderer.invoke('downloads:freeUpWatched'),
+    runSmartDownloadsNow: () => ipcRenderer.invoke('downloads:runSmartDownloadsNow'),
     onUpdated: (cb) => subscribe<DownloadEntry[]>('downloads:updated', cb),
   },
   player: {

@@ -1,13 +1,17 @@
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { evaluatePlaybackRecommendation } from '../shared/connection-advisor';
+import { downloadEntryToMediaItem } from '../shared/offline-mode';
+import { WATCHED_THRESHOLD_RATIO } from '../shared/smart-downloads';
 import {
   SyncPlayEngine,
+  computeExpectedPositionSec,
   secondsToTicks,
   ticksToSeconds,
   type SyncPlayServerCommand,
   type TimeSyncSample,
 } from '../shared/syncplay-engine';
+import { enrichSyncPlayGroups } from '../shared/syncplay-enrichment';
 import type { MediaItem, SyncPlayGroupInfo, SyncPlayState } from '../shared/types';
 import type { DownloadManager } from './downloader';
 import type {
@@ -28,12 +32,14 @@ export class SyncPlayManager extends EventEmitter {
   private timeSyncTimer: NodeJS.Timeout | null = null;
   private groupPollTimer: NodeJS.Timeout | null = null;
   private progressTimer: NodeJS.Timeout | null = null;
+  private reconnectRecoveryTimer: NodeJS.Timeout | null = null;
 
   private activePlaySessionId: string | null = null;
   private activeMediaItem: MediaItem | null = null;
   private allowedStreamItemIds = new Set<string>();
   private lastHardSeekMs = 0;
   private loadingQueueItem = false;
+  private recoveringReconnect = false;
 
   constructor(
     private readonly jellyfin: JellyfinClient,
@@ -49,6 +55,7 @@ export class SyncPlayManager extends EventEmitter {
   private createInitialState(): SyncPlayState {
     return {
       connected: false,
+      reconnecting: false,
       inGroup: false,
       groupId: null,
       groupName: null,
@@ -109,10 +116,12 @@ export class SyncPlayManager extends EventEmitter {
     if (this.groupPollTimer) clearInterval(this.groupPollTimer);
     if (this.driftTimer) clearInterval(this.driftTimer);
     if (this.progressTimer) clearInterval(this.progressTimer);
+    if (this.reconnectRecoveryTimer) clearTimeout(this.reconnectRecoveryTimer);
     this.timeSyncTimer = null;
     this.groupPollTimer = null;
     this.driftTimer = null;
     this.progressTimer = null;
+    this.reconnectRecoveryTimer = null;
 
     if (this.state.inGroup) {
       await this.leaveGroup().catch(() => {});
@@ -125,11 +134,22 @@ export class SyncPlayManager extends EventEmitter {
   }
 
   private bindEvents(): void {
-    this.jellyfin.on('ws-state', (connected: boolean) => {
+    this.jellyfin.on('ws-state', (connected: boolean, isReconnect = false) => {
       this.state.connected = connected;
       if (connected) {
-        void this.syncClock();
-        void this.refreshGroups();
+        void this.downloads.syncDirtyProgress().catch(() => {});
+        if (this.state.inGroup && (isReconnect || this.state.reconnecting)) {
+          void this.handleReconnectRecovery();
+        } else {
+          this.state.reconnecting = false;
+          void this.syncClock();
+          void this.refreshGroups();
+        }
+      } else if (this.state.inGroup) {
+        this.state.reconnecting = true;
+        this.state.correctionMode = 'none';
+        this.state.lastEventMessage = 'Connection blip — reconnecting…';
+        void this.mpv.setSpeed(1.0).catch(() => {});
       }
       this.emitState();
     });
@@ -218,7 +238,12 @@ export class SyncPlayManager extends EventEmitter {
   async refreshGroups(): Promise<SyncPlayGroupInfo[]> {
     if (!this.jellyfin.getAccessToken()) return [];
     try {
-      const groups = await this.jellyfin.syncPlayList();
+      const [rawGroups, sessions] = await Promise.all([
+        this.jellyfin.syncPlayList(),
+        this.jellyfin.getSessions().catch(() => []),
+      ]);
+      const selfName = this.storage.getSecrets().username;
+      const groups = enrichSyncPlayGroups(rawGroups, sessions, selfName);
       this.state.availableGroups = groups;
       this.emitState();
       return groups;
@@ -227,20 +252,164 @@ export class SyncPlayManager extends EventEmitter {
     }
   }
 
+  /**
+   * Recover an active SyncPlay session after a WebSocket drop / Wi-Fi blip:
+   * 1. Re-sync NTP server clock so offset & RTT are fresh.
+   * 2. Inspect live groups — if the room ended, clean up; if dropped from participants
+   *    (or the partner switched items while we were offline), rejoin the room so Jellyfin
+   *    re-sends GroupJoined + PlayQueue.
+   * 3. Otherwise immediately re-anchor mpv drift & playback state and notify SyncPlay Ready/Ping.
+   */
+  async handleReconnectRecovery(): Promise<void> {
+    if (this.recoveringReconnect) return;
+    const gid = this.state.groupId;
+    if (!this.state.inGroup || !gid) {
+      this.state.reconnecting = false;
+      this.emitState();
+      return;
+    }
+
+    if (this.reconnectRecoveryTimer) {
+      clearTimeout(this.reconnectRecoveryTimer);
+      this.reconnectRecoveryTimer = null;
+    }
+
+    this.recoveringReconnect = true;
+    try {
+      await this.syncClock();
+
+      let rawGroups: SyncPlayGroupInfo[];
+      try {
+        const [listed, sessions] = await Promise.all([
+          this.jellyfin.syncPlayList(),
+          this.jellyfin.getSessions().catch(() => []),
+        ]);
+        const selfName = this.storage.getSecrets().username;
+        rawGroups = enrichSyncPlayGroups(listed, sessions, selfName);
+        this.state.availableGroups = rawGroups;
+      } catch {
+        // Server still unreachable briefly right after socket open — retry shortly
+        if (this.state.inGroup && this.state.connected) {
+          this.reconnectRecoveryTimer = setTimeout(() => {
+            this.reconnectRecoveryTimer = null;
+            void this.handleReconnectRecovery();
+          }, 2500);
+        }
+        return;
+      }
+
+      const match = rawGroups.find((g) => g.groupId === gid);
+      if (!match) {
+        this.clearScheduledCommand();
+        await this.mpv.setSpeed(1.0).catch(() => {});
+        this.state.inGroup = false;
+        this.state.reconnecting = false;
+        this.state.groupId = null;
+        this.state.groupName = null;
+        this.state.groupState = 'Idle';
+        this.state.participants = [];
+        this.state.driftSec = 0;
+        this.state.correctionMode = 'none';
+        this.state.lastEventMessage = 'SyncPlay room ended';
+        this.emitState();
+        void this.mpv.showOsd('Watch Together · Room ended', 2000);
+        return;
+      }
+
+      const selfName = (this.storage.getSecrets().username || '').trim().toLowerCase();
+      const stillIn =
+        selfName.length > 0 &&
+        match.participants.some((p) => p.trim().toLowerCase() === selfName);
+      const itemChangedWhileOffline = Boolean(
+        match.currentItemId &&
+          this.state.currentItemId &&
+          match.currentItemId !== this.state.currentItemId,
+      );
+
+      this.state.groupName = match.groupName || this.state.groupName;
+      this.state.groupState = match.state;
+      this.state.participants = match.participants;
+
+      if (!stillIn || itemChangedWhileOffline) {
+        await this.jellyfin.syncPlayJoin(gid);
+      } else if (this.mpv.isRunning()) {
+        const p = this.mpv.getState();
+        if (match.state === 'Paused' && !p.paused) {
+          await this.mpv.setPause(true, true).catch(() => {});
+          await this.mpv.setSpeed(1.0).catch(() => {});
+        } else if (match.state === 'Playing') {
+          const decision = this.engine.checkDrift(p.positionSec, Date.now());
+          if (Math.abs(decision.driftSec) > 0.35) {
+            this.lastHardSeekMs = Date.now();
+            await this.mpv.setSpeed(1.0).catch(() => {});
+            await this.mpv.seek(decision.targetPositionSec, true).catch(() => {});
+          }
+          if (p.paused) {
+            await this.mpv.setPause(false, true).catch(() => {});
+          }
+        }
+
+        if (this.state.currentPlaylistItemId) {
+          const updatedP = this.mpv.getState();
+          await this.jellyfin
+            .syncPlayReady(
+              this.engine.buildReadyPayload({
+                positionSec: updatedP.positionSec,
+                isPlaying: match.state === 'Playing' && !updatedP.paused,
+                playlistItemId: this.state.currentPlaylistItemId,
+                localNowMs: Date.now(),
+              }),
+            )
+            .catch(() => {});
+        }
+      }
+
+      void this.jellyfin.syncPlayPing(this.state.rttMs).catch(() => {});
+      this.state.reconnecting = false;
+      this.state.lastEventMessage = 'Reconnected to room';
+      this.emitState();
+      void this.mpv.showOsd('Watch Together · Reconnected', 1800);
+    } catch {
+      if (this.state.inGroup && this.state.connected) {
+        this.reconnectRecoveryTimer = setTimeout(() => {
+          this.reconnectRecoveryTimer = null;
+          void this.handleReconnectRecovery();
+        }, 3000);
+      }
+    } finally {
+      this.recoveringReconnect = false;
+    }
+  }
+
   async playSolo(itemId: string, allowStreamFallback = false): Promise<void> {
     if (this.state.inGroup) {
       await this.leaveGroup();
     }
-    const item = await this.jellyfin.getItem(itemId);
     const local = this.downloads.findCompletedByItemId(itemId);
+    let item: MediaItem;
+    try {
+      item = await this.jellyfin.getItem(itemId);
+    } catch (err) {
+      if (local) {
+        item = downloadEntryToMediaItem(local);
+      } else {
+        throw err;
+      }
+    }
+
     if (!local && !allowStreamFallback) {
       throw new Error('This title is not downloaded locally yet.');
     }
 
-    const startSec =
-      item.playbackPositionTicks && item.playbackPositionTicks > 0
-        ? ticksToSeconds(item.playbackPositionTicks)
-        : 0;
+    // Prefer unsynced local resume position when offline progress is pending
+    const resumeTicks =
+      local?.resumeDirty && typeof local.resumePositionTicks === 'number'
+        ? local.resumePositionTicks
+        : item.playbackPositionTicks && item.playbackPositionTicks > 0
+          ? item.playbackPositionTicks
+          : (local?.resumePositionTicks ?? 0);
+
+    const startSec = resumeTicks > 0 ? ticksToSeconds(resumeTicks) : 0;
 
     await this.openMediaInMpv({
       item,
@@ -417,6 +586,7 @@ export class SyncPlayManager extends EventEmitter {
     }
     await this.mpv.setSpeed(1.0).catch(() => {});
     this.state.inGroup = false;
+    this.state.reconnecting = false;
     this.state.groupId = null;
     this.state.groupName = null;
     this.state.groupState = 'Idle';
@@ -460,6 +630,7 @@ export class SyncPlayManager extends EventEmitter {
     if (evt.Type === 'GroupJoined') {
       const info = evt.Data as JellyfinRawGroupInfo;
       this.state.inGroup = true;
+      this.state.reconnecting = false;
       this.state.groupId = info.GroupId;
       this.state.groupName = info.GroupName;
       this.state.groupState = info.State;
@@ -501,6 +672,7 @@ export class SyncPlayManager extends EventEmitter {
     if (evt.Type === 'GroupLeft' || evt.Type === 'NotInGroup' || evt.Type === 'GroupDoesNotExist') {
       this.clearScheduledCommand();
       this.state.inGroup = false;
+      this.state.reconnecting = false;
       this.state.groupId = null;
       this.state.groupName = null;
       this.state.groupState = 'Idle';
@@ -580,7 +752,15 @@ export class SyncPlayManager extends EventEmitter {
       }
 
       this.state.waitingForDownloadItem = null;
-      const startSec = ticksToSeconds(startPositionTicks);
+      const timeline = this.engine.getTimeline();
+      const startSec =
+        isPlaying && timeline.playlistItemId === playlistItemId
+          ? computeExpectedPositionSec(
+              timeline,
+              Date.now(),
+              this.engine.getTimeSync().offsetMs,
+            )
+          : ticksToSeconds(startPositionTicks);
 
       // Signal Buffering to Jellyfin SyncPlay before loading local file
       await this.jellyfin
@@ -782,15 +962,32 @@ export class SyncPlayManager extends EventEmitter {
   private async reportProgressTick(): Promise<void> {
     if (!this.activeMediaItem || !this.activePlaySessionId || !this.mpv.isRunning()) return;
     const p = this.mpv.getState();
-    await this.jellyfin
-      .reportPlaybackProgress({
-        ItemId: this.activeMediaItem.id,
-        MediaSourceId: this.activeMediaItem.mediaSourceId,
-        PositionTicks: secondsToTicks(p.positionSec),
-        IsPaused: p.paused,
-        PlaySessionId: this.activePlaySessionId,
-      })
-      .catch(() => {});
+    const positionTicks = secondsToTicks(p.positionSec);
+    const runtimeTicks =
+      this.activeMediaItem.runtimeTicks ||
+      (p.durationSec > 0 ? secondsToTicks(p.durationSec) : undefined);
+
+    let reportedOnline = false;
+    if (this.jellyfin.getAccessToken()) {
+      try {
+        await this.jellyfin.reportPlaybackProgress({
+          ItemId: this.activeMediaItem.id,
+          MediaSourceId: this.activeMediaItem.mediaSourceId,
+          PositionTicks: positionTicks,
+          IsPaused: p.paused,
+          PlaySessionId: this.activePlaySessionId,
+        });
+        reportedOnline = true;
+      } catch {
+        reportedOnline = false;
+      }
+    }
+
+    this.downloads.updateLocalProgress(this.activeMediaItem.id, {
+      positionTicks,
+      runtimeTicks,
+      markDirty: !reportedOnline,
+    });
   }
 
   private async reportStopped(itemId: string | null, positionSec: number): Promise<void> {
@@ -798,16 +995,42 @@ export class SyncPlayManager extends EventEmitter {
     if (itemId && itemId !== this.activeMediaItem.id) return;
     const sid = this.activePlaySessionId;
     const item = this.activeMediaItem;
+    const durationSec = this.mpv.getState().durationSec;
     this.activePlaySessionId = null;
     this.activeMediaItem = null;
-    await this.jellyfin
-      .reportPlaybackStopped({
-        ItemId: item.id,
-        MediaSourceId: item.mediaSourceId,
-        PositionTicks: secondsToTicks(positionSec),
-        PlaySessionId: sid,
-      })
-      .catch(() => {});
+
+    const positionTicks = secondsToTicks(positionSec);
+    const runtimeTicks =
+      item.runtimeTicks || (durationSec > 0 ? secondsToTicks(durationSec) : undefined);
+    const reachedWatched = Boolean(
+      runtimeTicks && runtimeTicks > 0 && positionTicks / runtimeTicks >= WATCHED_THRESHOLD_RATIO,
+    );
+
+    let reportedOnline = false;
+    if (this.jellyfin.getAccessToken()) {
+      try {
+        await this.jellyfin.reportPlaybackStopped({
+          ItemId: item.id,
+          MediaSourceId: item.mediaSourceId,
+          PositionTicks: positionTicks,
+          PlaySessionId: sid,
+        });
+        reportedOnline = true;
+      } catch {
+        reportedOnline = false;
+      }
+    }
+
+    this.downloads.updateLocalProgress(item.id, {
+      positionTicks,
+      runtimeTicks,
+      played: reachedWatched || undefined,
+      markDirty: !reportedOnline,
+    });
+
+    if (reportedOnline && reachedWatched && item.type === 'Episode') {
+      void this.downloads.runSmartDownloadsPass().catch(() => {});
+    }
   }
 
   private async stopPlaybackReporting(): Promise<void> {

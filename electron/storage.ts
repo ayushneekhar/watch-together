@@ -46,6 +46,9 @@ export function getDefaultSettings(): AppSettings {
     defaultQuality: '1080p',
     autoJoinGroup: true,
     autoStreamOnFastConnection: true,
+    smartDownloadsEnabled: false,
+    smartDownloadsKeepNext: 2,
+    smartDownloadsAutoDeleteDays: 3,
   };
 }
 
@@ -89,6 +92,17 @@ export class AppStorage {
         jellyfinUrl: (parsed.jellyfinUrl || defaults.jellyfinUrl).replace(/\/+$/, ''),
         seerrUrl: (parsed.seerrUrl || defaults.seerrUrl).replace(/\/+$/, ''),
         transcoderUrl: (parsed.transcoderUrl || defaults.transcoderUrl).replace(/\/+$/, ''),
+        smartDownloadsKeepNext: Math.max(
+          1,
+          Math.min(10, Math.round(parsed.smartDownloadsKeepNext ?? defaults.smartDownloadsKeepNext)),
+        ),
+        smartDownloadsAutoDeleteDays: Math.max(
+          0,
+          Math.min(
+            90,
+            Math.round(parsed.smartDownloadsAutoDeleteDays ?? defaults.smartDownloadsAutoDeleteDays),
+          ),
+        ),
       };
     } catch {
       return defaults;

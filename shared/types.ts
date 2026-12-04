@@ -22,6 +22,7 @@ export interface AuthSession {
   serverName: string;
   seerrConnected: boolean;
   canDownload: boolean;
+  offline?: boolean;
 }
 
 export interface AppSettings {
@@ -32,6 +33,9 @@ export interface AppSettings {
   defaultQuality: QualityProfile;
   autoJoinGroup: boolean;
   autoStreamOnFastConnection: boolean;
+  smartDownloadsEnabled: boolean;
+  smartDownloadsKeepNext: number;
+  smartDownloadsAutoDeleteDays: number;
 }
 
 export interface MediaStreamInfo {
@@ -109,11 +113,16 @@ export interface DownloadEntry {
   title: string;
   subtitle?: string;
   itemType: string;
+  seriesId?: string;
   seriesName?: string;
   seasonNumber?: number;
   episodeNumber?: number;
   posterUrl?: string;
   runtimeTicks?: number;
+  resumePositionTicks?: number;
+  resumeDirty?: boolean;
+  played?: boolean;
+  watchedAt?: number;
   quality: QualityProfile;
   status: DownloadStatus;
   transcodeJobId?: string;
@@ -132,6 +141,12 @@ export interface DownloadEntry {
   createdAt: number;
   updatedAt: number;
   completedAt?: number;
+}
+
+export interface WatchedCleanupSummary {
+  count: number;
+  reclaimableBytes: number;
+  entryIds: string[];
 }
 
 export interface LocalFileMatchCandidate {
@@ -187,6 +202,10 @@ export interface SyncPlayGroupInfo {
   lastUpdatedAt: string;
   currentItemId?: string;
   currentItemTitle?: string;
+  currentItemType?: string;
+  currentSeriesName?: string;
+  currentEpisodeCode?: string;
+  watchingUser?: string;
 }
 
 export interface SyncPlayQueueItem {
@@ -204,6 +223,7 @@ export interface ConnectionAdvice {
 
 export interface SyncPlayState {
   connected: boolean;
+  reconnecting: boolean;
   inGroup: boolean;
   groupId: string | null;
   groupName: string | null;
@@ -307,6 +327,7 @@ export interface TranscoderHealth {
 export interface WatchTogetherApi {
   auth: {
     getSession: () => Promise<AuthSession | null>;
+    reconnect: () => Promise<AuthSession | null>;
     login: (payload: {
       jellyfinUrl: string;
       seerrUrl: string;
@@ -315,6 +336,7 @@ export interface WatchTogetherApi {
       password: string;
     }) => Promise<AuthSession>;
     logout: () => Promise<void>;
+    onSessionChanged: (cb: (session: AuthSession | null) => void) => () => void;
   };
   settings: {
     get: () => Promise<AppSettings>;
@@ -367,6 +389,13 @@ export interface WatchTogetherApi {
       links: Array<{ itemId: string; filePath: string }>,
     ) => Promise<DownloadEntry[]>;
     openFolder: (downloadId?: string) => Promise<void>;
+    getWatchedCleanupSummary: () => Promise<WatchedCleanupSummary>;
+    freeUpWatched: () => Promise<{ deletedCount: number; freedBytes: number }>;
+    runSmartDownloadsNow: () => Promise<{
+      queuedCount: number;
+      deletedCount: number;
+      freedBytes: number;
+    }>;
     onUpdated: (cb: (entries: DownloadEntry[]) => void) => () => void;
   };
   player: {
