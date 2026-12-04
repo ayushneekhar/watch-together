@@ -37,16 +37,29 @@ interface InternalJob extends TranscodeJobInfo {
   cancelled?: boolean;
 }
 
-interface ProbeStream {
+export interface ProbeStream {
   index: number;
   codec_type?: string;
   codec_name?: string;
+  pix_fmt?: string;
   avg_frame_rate?: string;
 }
 
-interface ProbeOutput {
+export interface ProbeOutput {
   streams?: ProbeStream[];
   format?: { duration?: string };
+}
+
+const CUDA_DECODE_CODECS = new Set(['h264', 'hevc', 'vp9']);
+
+export function canUseCudaDecode(videoStream?: ProbeStream): boolean {
+  const codec = (videoStream?.codec_name || '').toLowerCase();
+  if (!CUDA_DECODE_CODECS.has(codec)) return false;
+  // NVDEC does not support 10-bit H.264 (Hi10P); 10-bit HEVC & VP9 are supported.
+  if (codec === 'h264' && (videoStream?.pix_fmt || '').toLowerCase().includes('10')) {
+    return false;
+  }
+  return true;
 }
 
 function parseFrameRate(rate?: string): number {
@@ -295,7 +308,7 @@ export class TranscoderManager {
           '-v',
           'error',
           '-show_entries',
-          'stream=index,codec_type,codec_name,avg_frame_rate:format=duration',
+          'stream=index,codec_type,codec_name,pix_fmt,avg_frame_rate:format=duration',
           '-of',
           'json',
           filePath,
@@ -308,16 +321,18 @@ export class TranscoderManager {
     }
   }
 
-  private buildFfmpegArgs(
-    job: InternalJob,
+  buildFfmpegArgs(
+    job: Pick<InternalJob, 'profile' | 'sourcePath' | 'tempPath'>,
     probe: ProbeOutput,
     useNvenc: boolean,
+    useCudaDecode = false,
   ): string[] {
     const is1080 = job.profile === '1080p';
     const maxHeight = is1080 ? 1080 : 720;
     const targetBitrate = is1080 ? '4500k' : '2200k';
     const maxRate = is1080 ? '6000k' : '3000k';
     const bufSize = is1080 ? '9000k' : '4500k';
+    const cudaPipeline = useNvenc && useCudaDecode;
 
     const args: string[] = [
       '-y',
@@ -327,13 +342,20 @@ export class TranscoderManager {
       '-progress',
       'pipe:1',
       '-nostats',
+    ];
+
+    if (cudaPipeline) {
+      args.push('-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda');
+    }
+
+    args.push(
       '-i',
       job.sourcePath,
       '-map',
       '0:v:0',
       '-map',
       '0:a?',
-    ];
+    );
 
     // Map text subtitle streams explicitly so bitmap subs never break MKV remux or bloat size
     const streams = probe.streams || [];
@@ -360,7 +382,7 @@ export class TranscoderManager {
       args.push('-map', '0:t?', '-c:t', 'copy');
     }
 
-    // Video encoding: NVENC h264 (CPU decode handles AV1/10-bit cleanly on GTX 1650) or libx264 fallback
+    // Video encoding: CUDA NVDEC + scale_cuda + NVENC for h264/hevc/vp9, CPU decode + NVENC for AV1/fallback, or libx264
     if (useNvenc) {
       args.push(
         '-c:v',
@@ -378,7 +400,9 @@ export class TranscoderManager {
         '-bufsize',
         bufSize,
         '-vf',
-        `scale=-2:'min(${maxHeight},ih)',format=yuv420p`,
+        cudaPipeline
+          ? `scale_cuda=-2:'min(${maxHeight},ih)':format=nv12`
+          : `scale=-2:'min(${maxHeight},ih)',format=yuv420p`,
       );
     } else {
       args.push(
@@ -412,18 +436,25 @@ export class TranscoderManager {
       job.durationSeconds = probedDuration;
     }
 
-    const attempts: Array<{ useNvenc: boolean; label: 'h264_nvenc' | 'libx264' }> =
-      this.nvencSupported
-        ? [
-            { useNvenc: true, label: 'h264_nvenc' },
-            { useNvenc: false, label: 'libx264' },
-          ]
-        : [{ useNvenc: false, label: 'libx264' }];
-
-    let lastError = 'Transcode failed';
-
     const videoStream = (probe.streams || []).find((s) => s.codec_type === 'video');
     const sourceFps = parseFrameRate(videoStream?.avg_frame_rate);
+    const cudaDecodeEligible = canUseCudaDecode(videoStream);
+
+    const attempts: Array<{ useNvenc: boolean; useCudaDecode: boolean; label: 'h264_nvenc' | 'libx264' }> =
+      this.nvencSupported
+        ? cudaDecodeEligible
+          ? [
+              { useNvenc: true, useCudaDecode: true, label: 'h264_nvenc' },
+              { useNvenc: true, useCudaDecode: false, label: 'h264_nvenc' },
+              { useNvenc: false, useCudaDecode: false, label: 'libx264' },
+            ]
+          : [
+              { useNvenc: true, useCudaDecode: false, label: 'h264_nvenc' },
+              { useNvenc: false, useCudaDecode: false, label: 'libx264' },
+            ]
+        : [{ useNvenc: false, useCudaDecode: false, label: 'libx264' }];
+
+    let lastError = 'Transcode failed';
 
     for (const attempt of attempts) {
       if (job.cancelled) return;
@@ -431,7 +462,7 @@ export class TranscoderManager {
       job.progress = 0;
       job.updatedAt = Date.now();
 
-      const args = this.buildFfmpegArgs(job, probe, attempt.useNvenc);
+      const args = this.buildFfmpegArgs(job, probe, attempt.useNvenc, attempt.useCudaDecode);
       const result = await this.spawnFfmpeg(job, args, sourceFps);
 
       if (job.cancelled) return;
