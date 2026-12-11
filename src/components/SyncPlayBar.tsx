@@ -2,24 +2,23 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   AudioLines,
   Check,
-  Headphones,
   Loader2,
   LogOut,
   Mic,
   MicOff,
+  MoreHorizontal,
   Pause,
   PhoneOff,
   Play,
   SlidersHorizontal,
   Square,
   Subtitles,
-  Users,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import { formatDuration } from '../../shared/format';
 import { formatDisplayName, getRoomLocalCopyBadge } from '../../shared/syncplay-enrichment';
-import type { DownloadEntry, PlayerState, SyncPlayState } from '../../shared/types';
+import type { DownloadEntry, MpvTrack, PlayerState, SyncPlayState } from '../../shared/types';
 import type { VoiceController } from '../voice/useVoiceChat';
 
 interface SyncPlayBarProps {
@@ -31,6 +30,8 @@ interface SyncPlayBarProps {
   voice: VoiceController;
 }
 
+type OpenPopover = 'audio' | 'subs' | 'voice' | 'more' | null;
+
 function formatVoicePresenceLabel(names: string[]): string {
   const formatted = Array.from(
     new Set(names.map((n) => formatDisplayName(n)).filter(Boolean)),
@@ -41,6 +42,25 @@ function formatVoicePresenceLabel(names: string[]): string {
   return `${formatted[0]} +${formatted.length - 1} in voice`;
 }
 
+function formatShortTrackCode(track: MpvTrack | undefined, fallback: string): string {
+  if (!track) return fallback;
+  const lang = (track.lang || '').trim();
+  if (lang) {
+    return lang.slice(0, 3).toUpperCase();
+  }
+  const title = (track.title || '').trim();
+  if (title) {
+    const letters = title.replace(/[^a-zA-Z0-9]/g, '');
+    if (letters) return letters.slice(0, 3).toUpperCase();
+  }
+  return fallback;
+}
+
+function getInitial(name?: string | null): string {
+  const display = formatDisplayName(name);
+  return display ? display.charAt(0).toUpperCase() : '?';
+}
+
 export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
   player,
   syncPlay,
@@ -49,33 +69,35 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
   offline = false,
   voice,
 }) => {
-  const [voiceSettingsOpen, setVoiceSettingsOpen] = useState(false);
-  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const [openPopover, setOpenPopover] = useState<OpenPopover>(null);
+  const actionsRef = useRef<HTMLDivElement | null>(null);
 
   const isInVoice = voice.state.status === 'connected';
   const isConnectingVoice = voice.state.status === 'connecting';
   const canUseVoice = syncPlay.inGroup && !offline;
 
   useEffect(() => {
-    if (!isInVoice) {
-      setVoiceSettingsOpen(false);
+    if (!isInVoice && openPopover === 'voice') {
+      setOpenPopover(null);
     }
-  }, [isInVoice]);
+  }, [isInVoice, openPopover]);
 
   const { refreshDevices } = voice;
 
   useEffect(() => {
-    if (!voiceSettingsOpen) return;
-    void refreshDevices();
+    if (!openPopover) return;
+    if (openPopover === 'voice') {
+      void refreshDevices();
+    }
 
     const onMouseDown = (event: MouseEvent) => {
-      if (popoverRef.current && !popoverRef.current.contains(event.target as Node)) {
-        setVoiceSettingsOpen(false);
+      if (actionsRef.current && !actionsRef.current.contains(event.target as Node)) {
+        setOpenPopover(null);
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        setVoiceSettingsOpen(false);
+        setOpenPopover(null);
       }
     };
     document.addEventListener('mousedown', onMouseDown);
@@ -84,24 +106,65 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
       document.removeEventListener('mousedown', onMouseDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [voiceSettingsOpen, refreshDevices]);
+  }, [openPopover, refreshDevices]);
 
   if (!player.running && !syncPlay.inGroup) return null;
 
   const audioTracks = player.tracks.filter((t) => t.type === 'audio');
   const subTracks = player.tracks.filter((t) => t.type === 'sub');
+  const activeAudioTrack =
+    audioTracks.find((t) => t.id === player.activeAudioId) ?? audioTracks.find((t) => t.selected);
+  const activeSubTrack =
+    player.activeSubId != null
+      ? subTracks.find((t) => t.id === player.activeSubId)
+      : undefined;
+
+  const audioCode = formatShortTrackCode(activeAudioTrack, audioTracks.length > 0 ? 'AUD' : 'Off');
+  const subCode = activeSubTrack ? formatShortTrackCode(activeSubTrack, 'SUB') : 'Off';
+
   const title = player.itemTitle || syncPlay.currentItemTitle || 'Waiting for media…';
   const localCopyBadge = syncPlay.inGroup
     ? getRoomLocalCopyBadge(syncPlay.currentItemId, downloads)
     : null;
+  const hasLocalCopy = player.sourceMode === 'local' || localCopyBadge?.kind === 'ready';
+  const localCopyTooltip =
+    player.sourceMode === 'local'
+      ? 'Playing from local copy'
+      : localCopyBadge?.label || 'Local copy ready';
 
-  const showVoiceStrip =
-    canUseVoice && (isInVoice || isConnectingVoice || voice.roomPeers.length > 0);
+  const selfLower = (currentUsername || '').trim().toLowerCase();
+  const otherParticipants = Array.from(
+    new Set(
+      syncPlay.participants
+        .filter((p) => p.trim().toLowerCase() !== selfLower)
+        .map((p) => formatDisplayName(p))
+        .filter(Boolean),
+    ),
+  );
+  const roomPresenceLabel =
+    otherParticipants.length > 0
+      ? `With ${otherParticipants.join(', ')}`
+      : syncPlay.groupName || 'Room';
+
+  const showDrift = !syncPlay.reconnecting && Math.abs(syncPlay.driftSec) >= 0.5;
   const volumePercent = Math.round(voice.state.volume * 100);
   const selfDisplayName = formatDisplayName(currentUsername) || 'You';
   const sinkIdSupported =
     typeof HTMLMediaElement !== 'undefined' &&
     'setSinkId' in HTMLMediaElement.prototype;
+
+  const roomPeerNames = Array.from(
+    new Set(voice.roomPeers.map((p) => formatDisplayName(p.userName)).filter(Boolean)),
+  );
+  const joinVoiceLabel =
+    roomPeerNames.length === 1 ? `Join ${roomPeerNames[0]}` : 'Join voice';
+
+  const hasTrackButtons = audioTracks.length > 0 || subTracks.length > 0;
+  const hasMoreMenu = syncPlay.inGroup || player.running;
+
+  const togglePopover = (target: Exclude<OpenPopover, null>) => {
+    setOpenPopover((current) => (current === target ? null : target));
+  };
 
   const handleSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = Number(e.target.value);
@@ -111,334 +174,71 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
   };
 
   return (
-    <div className="border-t border-[#242424] bg-[#141414] px-5 py-3">
-      {/* Slim Voice Chat Strip (shown when in voice, connecting, or when someone else is in voice) */}
-      {showVoiceStrip && (
-        <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-[#222222] pb-2.5">
-          {isInVoice ? (
-            <>
-              {/* Peer chips with live speaking & mute indicators */}
-              <div className="flex min-w-0 flex-wrap items-center gap-2">
-                <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#3DDC97]">
-                  <Headphones className="h-3.5 w-3.5" />
-                  Voice
-                </span>
-
-                {/* Self chip */}
-                <span
-                  title="You"
-                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] transition-colors ${
-                    voice.state.muted
-                      ? 'border-[#3D2424] bg-black text-[#9A9A9A]'
-                      : voice.state.speaking
-                        ? 'border-[#3DDC97] bg-[#0D261B] text-[#F5F5F5] ring-1 ring-[#3DDC97]/40'
-                        : 'border-[#2A2A2A] bg-black text-[#CCCCCC]'
-                  }`}
-                >
-                  {voice.state.muted ? (
-                    <MicOff className="h-3 w-3 text-[#F28B82]" />
-                  ) : (
-                    <span
-                      className={`h-2 w-2 rounded-full ${
-                        voice.state.speaking
-                          ? 'bg-[#3DDC97] ring-2 ring-[#3DDC97]/30'
-                          : 'bg-[#444444]'
-                      }`}
-                    />
-                  )}
-                  <span className="max-w-[120px] truncate font-medium">{selfDisplayName}</span>
-                  <span className="text-[10px] text-[#777777]">(You)</span>
-                </span>
-
-                {/* Remote peer chips */}
-                {voice.state.peers.map((peer) => (
-                  <span
-                    key={peer.peerId}
-                    title={`${peer.deviceName}${peer.connectionState !== 'connected' ? ` · ${peer.connectionState}` : ''}`}
-                    className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] transition-colors ${
-                      peer.muted
-                        ? 'border-[#3D2424] bg-black text-[#9A9A9A]'
-                        : peer.speaking
-                          ? 'border-[#3DDC97] bg-[#0D261B] text-[#F5F5F5] ring-1 ring-[#3DDC97]/40'
-                          : 'border-[#2A2A2A] bg-black text-[#CCCCCC]'
-                    }`}
-                  >
-                    {peer.muted ? (
-                      <MicOff className="h-3 w-3 text-[#F28B82]" />
-                    ) : (
-                      <span
-                        className={`h-2 w-2 rounded-full ${
-                          peer.speaking
-                            ? 'bg-[#3DDC97] ring-2 ring-[#3DDC97]/30'
-                            : peer.connectionState === 'connected'
-                              ? 'bg-[#555555]'
-                              : 'bg-[#E6C56B]'
-                        }`}
-                      />
-                    )}
-                    <span className="max-w-[120px] truncate font-medium">
-                      {formatDisplayName(peer.userName)}
-                    </span>
-                  </span>
-                ))}
-
-                {voice.state.peers.length === 0 && (
-                  <span className="text-[11px] text-[#777777]">
-                    Waiting for partner to join voice…
-                  </span>
-                )}
-              </div>
-
-              {/* Voice Controls: Mute/Unmute, Voice Settings Popover, Leave Voice */}
-              <div className="flex shrink-0 items-center gap-2">
-                <button
-                  type="button"
-                  onClick={voice.toggleMuted}
-                  className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
-                    voice.state.muted
-                      ? 'border-[#6B2A2A] bg-[#1F1010] text-[#F28B82] hover:border-[#8C3636]'
-                      : 'border-[#2E2E2E] bg-black text-[#F5F5F5] hover:border-[#3DDC97]'
-                  }`}
-                  title={voice.state.muted ? 'Unmute microphone' : 'Mute microphone'}
-                >
-                  {voice.state.muted ? (
-                    <>
-                      <MicOff className="h-3.5 w-3.5" />
-                      Unmute
-                    </>
-                  ) : (
-                    <>
-                      <Mic className="h-3.5 w-3.5 text-[#3DDC97]" />
-                      Mute
-                    </>
-                  )}
-                </button>
-
-                {/* Voice Settings Popover */}
-                <div className="relative" ref={popoverRef}>
-                  <button
-                    type="button"
-                    onClick={() => setVoiceSettingsOpen((open) => !open)}
-                    className={`flex items-center gap-1 rounded-lg border px-2 py-1 text-xs transition-colors ${
-                      voiceSettingsOpen
-                        ? 'border-[#3DDC97] bg-[#0D261B] text-[#3DDC97]'
-                        : 'border-[#2E2E2E] bg-black text-[#CCCCCC] hover:border-[#3DDC97] hover:text-[#F5F5F5]'
-                    }`}
-                    title="Voice settings"
-                  >
-                    <SlidersHorizontal className="h-3.5 w-3.5" />
-                  </button>
-
-                  {voiceSettingsOpen && (
-                    <div className="absolute bottom-full right-0 z-40 mb-2 w-72 rounded-xl border border-[#2A2A2A] bg-[#141414] p-4 shadow-2xl">
-                      <div className="mb-3 flex items-center justify-between">
-                        <span className="text-xs font-semibold text-[#F5F5F5]">
-                          Voice Settings
-                        </span>
-                        <span className="text-[10px] text-[#777777]">WebRTC Audio</span>
-                      </div>
-
-                      {/* Voice Volume 0–200% */}
-                      <div className="mb-3.5">
-                        <div className="mb-1.5 flex items-center justify-between text-[11px]">
-                          <span className="flex items-center gap-1.5 text-[#CCCCCC]">
-                            {volumePercent === 0 ? (
-                              <VolumeX className="h-3.5 w-3.5 text-[#777777]" />
-                            ) : (
-                              <Volume2 className="h-3.5 w-3.5 text-[#3DDC97]" />
-                            )}
-                            Voice Volume
-                          </span>
-                          <span
-                            className={`tabular-nums font-medium ${
-                              volumePercent > 100 ? 'text-[#3DDC97]' : 'text-[#F5F5F5]'
-                            }`}
-                          >
-                            {volumePercent}%
-                          </span>
-                        </div>
-                        <input
-                          type="range"
-                          min={0}
-                          max={200}
-                          step={5}
-                          value={volumePercent}
-                          onChange={(e) => voice.setVolume(Number(e.target.value) / 100)}
-                          className="h-1.5 w-full cursor-pointer accent-[#3DDC97]"
-                        />
-                        <div className="mt-1 flex items-center justify-between text-[10px] text-[#666666]">
-                          <span>0%</span>
-                          <button
-                            type="button"
-                            onClick={() => voice.setVolume(1)}
-                            className="hover:text-[#3DDC97]"
-                          >
-                            100%
-                          </button>
-                          <span>200%</span>
-                        </div>
-                      </div>
-
-                      {/* Microphone Selector */}
-                      <div className="mb-3">
-                        <label className="mb-1 block text-[11px] text-[#9A9A9A]">
-                          Microphone
-                        </label>
-                        <select
-                          value={voice.state.inputDeviceId}
-                          onChange={(e) => void voice.setInputDevice(e.target.value)}
-                          className="w-full rounded-lg border border-[#262626] bg-black px-2.5 py-1.5 text-xs text-[#F5F5F5] outline-none focus:border-[#3DDC97]"
-                        >
-                          <option value="">System Default</option>
-                          {voice.devices.inputs.map((dev, idx) => (
-                            <option key={dev.deviceId || `in-${idx}`} value={dev.deviceId}>
-                              {dev.label || `Microphone ${idx + 1}`}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      {/* Output Device Selector */}
-                      <div>
-                        <label className="mb-1 block text-[11px] text-[#9A9A9A]">
-                          Output Device
-                        </label>
-                        {sinkIdSupported ? (
-                          <select
-                            value={voice.state.outputDeviceId}
-                            onChange={(e) => void voice.setOutputDevice(e.target.value)}
-                            className="w-full rounded-lg border border-[#262626] bg-black px-2.5 py-1.5 text-xs text-[#F5F5F5] outline-none focus:border-[#3DDC97]"
-                          >
-                            <option value="">System Default</option>
-                            {voice.devices.outputs.map((dev, idx) => (
-                              <option key={dev.deviceId || `out-${idx}`} value={dev.deviceId}>
-                                {dev.label || `Speaker ${idx + 1}`}
-                              </option>
-                            ))}
-                          </select>
-                        ) : (
-                          <div className="rounded-lg border border-[#242424] bg-black px-2.5 py-1.5 text-[11px] text-[#777777]">
-                            Uses system default audio output
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                <button
-                  type="button"
-                  onClick={voice.leaveVoice}
-                  className="flex items-center gap-1 rounded-lg border border-[#2E2E2E] bg-black px-2.5 py-1 text-xs text-[#CCCCCC] hover:border-[#6B2A2A] hover:text-[#F28B82]"
-                  title="Leave voice chat"
-                >
-                  <PhoneOff className="h-3.5 w-3.5" />
-                  Leave Voice
-                </button>
-              </div>
-            </>
-          ) : isConnectingVoice ? (
-            <>
-              <div className="flex items-center gap-2 text-xs text-[#CCCCCC]">
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#3DDC97]" />
-                <span>Connecting to voice…</span>
-              </div>
-              <button
-                type="button"
-                onClick={voice.leaveVoice}
-                className="flex items-center gap-1 rounded-lg border border-[#2E2E2E] bg-black px-2.5 py-1 text-xs text-[#CCCCCC] hover:border-[#6B2A2A] hover:text-[#F28B82]"
+    <div className="border-t border-[#262626] bg-[#141414] px-5 py-2.5 lg:flex lg:h-16 lg:items-center lg:py-0">
+      <div className="flex w-full flex-wrap items-center gap-x-4 gap-y-2.5 lg:flex-nowrap lg:gap-6">
+        {/* Left: Title + subtle local-copy check + SyncPlay meta */}
+        <div className="order-1 min-w-0 flex-1 lg:w-64 lg:flex-none">
+          <div className="flex items-center gap-1.5">
+            <span className="truncate text-[13px] font-medium text-[#F5F5F5]">{title}</span>
+            {hasLocalCopy ? (
+              <span
+                title={localCopyTooltip}
+                className="inline-flex shrink-0 items-center text-[#A8A8A8]"
               >
-                <PhoneOff className="h-3.5 w-3.5" />
-                Cancel
-              </button>
-            </>
-          ) : (
-            <>
-              {/* Subtle presence banner when partner is already in voice */}
-              <div className="flex items-center gap-2 text-xs">
-                <span className="h-2 w-2 rounded-full bg-[#3DDC97]" />
-                <span className="font-medium text-[#3DDC97]">
-                  {formatVoicePresenceLabel(voice.roomPeers.map((p) => p.userName))}
-                </span>
-                {voice.roomPeers[0]?.deviceName && (
-                  <span className="text-[11px] text-[#777777]">
-                    · {voice.roomPeers[0].deviceName}
-                  </span>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={() => void voice.joinVoice()}
-                className="flex items-center gap-1.5 rounded-lg bg-[#3DDC97] px-3 py-1 text-xs font-semibold text-black hover:bg-[#2EC584]"
-              >
-                <Headphones className="h-3.5 w-3.5" />
-                Join Voice
-              </button>
-            </>
-          )}
-        </div>
-      )}
-
-      <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
-        {/* Left: Title + SyncPlay room status */}
-        <div className="min-w-0 lg:w-72">
-          <div className="flex items-center gap-2">
-            <span className="truncate text-xs font-semibold text-[#F5F5F5]">{title}</span>
-            {player.sourceMode ? (
-              <span className="shrink-0 rounded border border-[#2C2C2C] bg-black px-1.5 py-0.5 text-[10px] uppercase text-[#3DDC97]">
-                {player.sourceMode === 'local' ? 'Local copy ready' : 'Stream'}
+                <Check className="h-3.5 w-3.5" />
               </span>
             ) : localCopyBadge ? (
               <span
-                className={`inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium ${
-                  localCopyBadge.kind === 'ready'
-                    ? 'border-[#3DDC97]/40 bg-[#0D261B] text-[#3DDC97]'
-                    : 'border-[#2C2C2C] bg-black text-[#CCCCCC]'
-                }`}
+                title={localCopyBadge.label}
+                className="inline-flex shrink-0 items-center text-[#A8A8A8]"
               >
-                {localCopyBadge.kind === 'ready' ? (
-                  <Check className="h-2.5 w-2.5" />
-                ) : (
-                  <Loader2 className="h-2.5 w-2.5 animate-spin text-[#3DDC97]" />
-                )}
-                {localCopyBadge.label}
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
               </span>
             ) : null}
           </div>
+
           {syncPlay.inGroup ? (
-            <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[#9A9A9A]">
-              <span className="inline-flex items-center gap-1 text-[#3DDC97]">
-                <Users className="h-3 w-3" />
-                {syncPlay.participants.length > 0
-                  ? syncPlay.participants.join(', ')
-                  : syncPlay.groupName || 'Room'}
-              </span>
+            <div className="mt-0.5 flex items-center gap-1.5 truncate text-[11.5px] text-[#A8A8A8]">
+              <span className="truncate">{roomPresenceLabel}</span>
               {syncPlay.reconnecting ? (
-                <span className="inline-flex items-center gap-1 text-[#E6C56B]">
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                  Reconnecting…
-                </span>
+                <>
+                  <span className="text-[#707070]">·</span>
+                  <span className="inline-flex shrink-0 items-center gap-1 text-[#F2B544]">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    Reconnecting…
+                  </span>
+                </>
               ) : (
-                <span className="tabular-nums text-[#777777]">
-                  · {syncPlay.groupState}
-                  {Math.abs(syncPlay.driftSec) > 0.01 &&
-                    ` · drift ${syncPlay.driftSec > 0 ? '+' : ''}${syncPlay.driftSec.toFixed(2)}s`}
-                  {player.speed !== 1.0 && ` (${player.speed.toFixed(2)}x)`}
-                </span>
+                <>
+                  <span className="shrink-0">· {syncPlay.groupState}</span>
+                  {showDrift && (
+                    <span className="shrink-0 tabular-nums text-[#F2B544]">
+                      · drift {syncPlay.driftSec > 0 ? '+' : ''}
+                      {syncPlay.driftSec.toFixed(1)}s
+                    </span>
+                  )}
+                  {player.speed !== 1.0 && (
+                    <span className="shrink-0 tabular-nums text-[#707070]">
+                      ({player.speed.toFixed(2)}x)
+                    </span>
+                  )}
+                </>
               )}
             </div>
           ) : (
-            <div className="mt-1 text-[11px] text-[#777777]">Solo playback in mpv</div>
+            <div className="mt-0.5 truncate text-[11.5px] text-[#707070]">
+              Solo playback in mpv
+            </div>
           )}
         </div>
 
-        {/* Center: Play/Pause + Scrubber */}
-        <div className="flex flex-1 items-center gap-3">
+        {/* Center: Play/Pause (only mint-filled element) + Scrubber */}
+        <div className="order-3 flex w-full basis-full items-center gap-3 lg:order-2 lg:w-auto lg:basis-auto lg:flex-1">
           <button
             type="button"
             disabled={!player.running}
             onClick={() => void window.watchTogether.player.togglePause()}
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#3DDC97] text-black hover:bg-[#2EC584] disabled:opacity-40"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#3DDC97] text-black transition-colors hover:bg-[#2EC584] disabled:opacity-40"
             title={player.paused ? 'Play' : 'Pause'}
           >
             {player.paused ? (
@@ -448,7 +248,7 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
             )}
           </button>
 
-          <span className="w-12 text-right text-[11px] tabular-nums text-[#9A9A9A]">
+          <span className="w-12 text-right text-[11px] tabular-nums text-[#A8A8A8]">
             {formatDuration(player.positionSec)}
           </span>
           <input
@@ -460,88 +260,410 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
             onChange={handleSeek}
             className="h-1 flex-1 cursor-pointer accent-[#3DDC97]"
           />
-          <span className="w-12 text-[11px] tabular-nums text-[#666666]">
+          <span className="w-12 text-[11px] tabular-nums text-[#707070]">
             {formatDuration(player.durationSec)}
           </span>
         </div>
 
-        {/* Right: Audio / Sub track switchers + Voice Join (idle) + Leave / Stop */}
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
+        {/* Right: [Audio] [Subs] | [VoiceCluster] | [More ⋯] */}
+        <div
+          ref={actionsRef}
+          className="order-2 flex shrink-0 items-center gap-1 lg:order-3"
+        >
+          {/* Audio track popover */}
           {audioTracks.length > 0 && (
-            <label className="flex items-center gap-1 rounded-lg border border-[#262626] bg-black px-2 py-1 text-[11px] text-[#CCCCCC]">
-              <AudioLines className="h-3.5 w-3.5 text-[#888888]" />
-              <select
-                value={player.activeAudioId ?? ''}
-                onChange={(e) =>
-                  void window.watchTogether.player.setAudioTrack(Number(e.target.value))
-                }
-                className="bg-black text-[11px] text-[#F5F5F5] outline-none"
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => togglePopover('audio')}
+                className={`flex h-8 items-center gap-1.5 rounded-lg px-2 transition-colors ${
+                  openPopover === 'audio'
+                    ? 'bg-[#1F1F1F] text-[#F5F5F5]'
+                    : 'text-[#A8A8A8] hover:bg-[#1F1F1F] hover:text-[#F5F5F5]'
+                }`}
+                title="Audio track"
               >
-                {audioTracks.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.title || t.lang || `Audio ${t.id}`}
-                  </option>
-                ))}
-              </select>
-            </label>
+                <AudioLines className="h-4 w-4 shrink-0" />
+                <span className="text-[10.5px] font-medium leading-none">{audioCode}</span>
+              </button>
+
+              {openPopover === 'audio' && (
+                <div className="absolute bottom-full right-0 z-40 mb-2 max-h-64 min-w-[200px] max-w-[260px] overflow-y-auto rounded-xl border border-[#262626] bg-[#1F1F1F] p-1.5">
+                  <div className="px-2.5 py-1 text-[11px] font-medium text-[#707070]">
+                    Audio
+                  </div>
+                  {audioTracks.map((t) => {
+                    const selected = t.id === player.activeAudioId;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => {
+                          void window.watchTogether.player.setAudioTrack(t.id);
+                          setOpenPopover(null);
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-[#262626] ${
+                          selected ? 'text-[#F5F5F5]' : 'text-[#A8A8A8]'
+                        }`}
+                      >
+                        <span className="truncate">
+                          {t.title || t.lang || `Audio ${t.id}`}
+                        </span>
+                        {selected && <Check className="h-3.5 w-3.5 shrink-0 text-[#3DDC97]" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           )}
 
+          {/* Subtitle track popover */}
           {subTracks.length > 0 && (
-            <label className="flex items-center gap-1 rounded-lg border border-[#262626] bg-black px-2 py-1 text-[11px] text-[#CCCCCC]">
-              <Subtitles className="h-3.5 w-3.5 text-[#888888]" />
-              <select
-                value={player.activeSubId ?? 'no'}
-                onChange={(e) => {
-                  const v = e.target.value;
-                  void window.watchTogether.player.setSubTrack(v === 'no' ? 'no' : Number(v));
-                }}
-                className="bg-black text-[11px] text-[#F5F5F5] outline-none"
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => togglePopover('subs')}
+                className={`flex h-8 items-center gap-1.5 rounded-lg px-2 transition-colors ${
+                  openPopover === 'subs'
+                    ? 'bg-[#1F1F1F] text-[#F5F5F5]'
+                    : 'text-[#A8A8A8] hover:bg-[#1F1F1F] hover:text-[#F5F5F5]'
+                }`}
+                title="Subtitles"
               >
-                <option value="no">Subs Off</option>
-                {subTracks.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.title || t.lang || `Sub ${t.id}`}
-                  </option>
-                ))}
-              </select>
-            </label>
+                <Subtitles className="h-4 w-4 shrink-0" />
+                <span className="text-[10.5px] font-medium leading-none">{subCode}</span>
+              </button>
+
+              {openPopover === 'subs' && (
+                <div className="absolute bottom-full right-0 z-40 mb-2 max-h-64 min-w-[200px] max-w-[260px] overflow-y-auto rounded-xl border border-[#262626] bg-[#1F1F1F] p-1.5">
+                  <div className="px-2.5 py-1 text-[11px] font-medium text-[#707070]">
+                    Subtitles
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void window.watchTogether.player.setSubTrack('no');
+                      setOpenPopover(null);
+                    }}
+                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-[#262626] ${
+                      player.activeSubId == null ? 'text-[#F5F5F5]' : 'text-[#A8A8A8]'
+                    }`}
+                  >
+                    <span className="truncate">Off</span>
+                    {player.activeSubId == null && (
+                      <Check className="h-3.5 w-3.5 shrink-0 text-[#3DDC97]" />
+                    )}
+                  </button>
+                  {subTracks.map((t) => {
+                    const selected = t.id === player.activeSubId;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => {
+                          void window.watchTogether.player.setSubTrack(t.id);
+                          setOpenPopover(null);
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-[#262626] ${
+                          selected ? 'text-[#F5F5F5]' : 'text-[#A8A8A8]'
+                        }`}
+                      >
+                        <span className="truncate">
+                          {t.title || t.lang || `Sub ${t.id}`}
+                        </span>
+                        {selected && <Check className="h-3.5 w-3.5 shrink-0 text-[#3DDC97]" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           )}
 
-          {canUseVoice && !showVoiceStrip && (
-            <button
-              type="button"
-              onClick={() => void voice.joinVoice()}
-              className="flex items-center gap-1.5 rounded-lg border border-[#2E2E2E] bg-black px-2.5 py-1.5 text-xs text-[#CCCCCC] hover:border-[#3DDC97] hover:text-[#3DDC97]"
-              title="Join room voice chat"
-            >
-              <Headphones className="h-3.5 w-3.5" />
-              Join Voice
-            </button>
+          {hasTrackButtons && (canUseVoice || hasMoreMenu) && (
+            <div className="mx-1 h-4 w-px bg-[#262626]" />
           )}
 
-          {syncPlay.inGroup && (
-            <button
-              type="button"
-              onClick={() => {
-                voice.leaveVoice();
-                void window.watchTogether.syncPlay.leaveGroup();
-              }}
-              className="flex items-center gap-1 rounded-lg border border-[#2E2E2E] bg-black px-2.5 py-1.5 text-xs text-[#CCCCCC] hover:border-[#6B2A2A] hover:text-[#F28B82]"
-            >
-              <LogOut className="h-3.5 w-3.5" />
-              Leave
-            </button>
+          {/* Single-state VoiceCluster */}
+          {canUseVoice && (
+            <div className="flex items-center gap-1">
+              {isInVoice ? (
+                <>
+                  {/* AvatarStack */}
+                  <div className="mr-1 flex items-center -space-x-1.5">
+                    {/* Self avatar (first, no "(You)") */}
+                    <span
+                      title={`${selfDisplayName}${voice.state.muted ? ' · Muted' : ''}`}
+                      className={`relative flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full border-2 bg-[#1F1F1F] text-[10px] font-medium text-[#F5F5F5] ${
+                        voice.state.speaking && !voice.state.muted
+                          ? 'border-[#3DDC97]'
+                          : 'border-[#141414]'
+                      }`}
+                    >
+                      {getInitial(selfDisplayName)}
+                      {voice.state.muted && (
+                        <span className="absolute -bottom-0.5 -right-0.5 flex h-3 w-3 items-center justify-center rounded-full bg-[#141414]">
+                          <MicOff className="h-[10px] w-[10px] text-[#F2685A]" />
+                        </span>
+                      )}
+                    </span>
+
+                    {/* Remote peer avatars */}
+                    {voice.state.peers.map((peer) => {
+                      const peerName = formatDisplayName(peer.userName);
+                      const connected = peer.connectionState === 'connected';
+                      return (
+                        <span
+                          key={peer.peerId}
+                          title={`${peerName} · ${peer.deviceName}${
+                            !connected ? ` · ${peer.connectionState}` : ''
+                          }`}
+                          className={`relative flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full border-2 bg-[#1F1F1F] text-[10px] font-medium ${
+                            peer.speaking && !peer.muted
+                              ? 'border-[#3DDC97]'
+                              : 'border-[#141414]'
+                          } ${connected ? 'text-[#F5F5F5]' : 'text-[#707070]'}`}
+                        >
+                          {getInitial(peerName)}
+                          {peer.muted && (
+                            <span className="absolute -bottom-0.5 -right-0.5 flex h-3 w-3 items-center justify-center rounded-full bg-[#141414]">
+                              <MicOff className="h-[10px] w-[10px] text-[#F2685A]" />
+                            </span>
+                          )}
+                        </span>
+                      );
+                    })}
+
+                    {/* Waiting for partner placeholder when alone in voice */}
+                    {voice.state.peers.length === 0 && (
+                      <span
+                        title="Waiting for partner"
+                        className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full border border-dashed border-[#262626] bg-[#141414]"
+                      />
+                    )}
+                  </div>
+
+                  {/* Mic toggle (32px ghost) */}
+                  <button
+                    type="button"
+                    onClick={voice.toggleMuted}
+                    className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors hover:bg-[#1F1F1F] ${
+                      voice.state.muted ? 'text-[#F2685A]' : 'text-[#F5F5F5]'
+                    }`}
+                    title={voice.state.muted ? 'Unmute microphone' : 'Mute microphone'}
+                  >
+                    {voice.state.muted ? (
+                      <MicOff className="h-4 w-4" />
+                    ) : (
+                      <Mic className="h-4 w-4" />
+                    )}
+                  </button>
+
+                  {/* Voice settings popover trigger (32px ghost) */}
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={() => togglePopover('voice')}
+                      className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${
+                        openPopover === 'voice'
+                          ? 'bg-[#1F1F1F] text-[#F5F5F5]'
+                          : 'text-[#A8A8A8] hover:bg-[#1F1F1F] hover:text-[#F5F5F5]'
+                      }`}
+                      title="Voice settings"
+                    >
+                      <SlidersHorizontal className="h-4 w-4" />
+                    </button>
+
+                    {openPopover === 'voice' && (
+                      <div className="absolute bottom-full right-0 z-40 mb-2 w-72 rounded-xl border border-[#262626] bg-[#1F1F1F] p-4">
+                        <div className="mb-3">
+                          <span className="text-xs font-semibold text-[#F5F5F5]">
+                            Voice settings
+                          </span>
+                        </div>
+
+                        {/* Voice Volume 0–200% */}
+                        <div className="mb-3.5">
+                          <div className="mb-1.5 flex items-center justify-between text-[11px]">
+                            <span className="flex items-center gap-1.5 text-[#A8A8A8]">
+                              {volumePercent === 0 ? (
+                                <VolumeX className="h-3.5 w-3.5 text-[#707070]" />
+                              ) : (
+                                <Volume2 className="h-3.5 w-3.5 text-[#3DDC97]" />
+                              )}
+                              Voice volume
+                            </span>
+                            <span
+                              className={`tabular-nums font-medium ${
+                                volumePercent > 100 ? 'text-[#3DDC97]' : 'text-[#F5F5F5]'
+                              }`}
+                            >
+                              {volumePercent}%
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={200}
+                            step={5}
+                            value={volumePercent}
+                            onChange={(e) => voice.setVolume(Number(e.target.value) / 100)}
+                            className="h-1.5 w-full cursor-pointer accent-[#3DDC97]"
+                          />
+                          <div className="mt-1 flex justify-end text-[10px] text-[#707070]">
+                            <button
+                              type="button"
+                              onClick={() => voice.setVolume(1)}
+                              className="transition-colors hover:text-[#3DDC97]"
+                            >
+                              Reset to 100%
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Microphone Selector */}
+                        <div className="mb-3">
+                          <label className="mb-1 block text-[11px] text-[#A8A8A8]">
+                            Microphone
+                          </label>
+                          <select
+                            value={voice.state.inputDeviceId}
+                            onChange={(e) => void voice.setInputDevice(e.target.value)}
+                            className="w-full rounded-lg border border-[#262626] bg-black px-2.5 py-1.5 text-xs text-[#F5F5F5] outline-none focus:border-[#3DDC97]"
+                          >
+                            <option value="">System Default</option>
+                            {voice.devices.inputs.map((dev, idx) => (
+                              <option key={dev.deviceId || `in-${idx}`} value={dev.deviceId}>
+                                {dev.label || `Microphone ${idx + 1}`}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        {/* Output Device Selector */}
+                        <div>
+                          <label className="mb-1 block text-[11px] text-[#A8A8A8]">
+                            Output device
+                          </label>
+                          {sinkIdSupported ? (
+                            <select
+                              value={voice.state.outputDeviceId}
+                              onChange={(e) => void voice.setOutputDevice(e.target.value)}
+                              className="w-full rounded-lg border border-[#262626] bg-black px-2.5 py-1.5 text-xs text-[#F5F5F5] outline-none focus:border-[#3DDC97]"
+                            >
+                              <option value="">System Default</option>
+                              {voice.devices.outputs.map((dev, idx) => (
+                                <option key={dev.deviceId || `out-${idx}`} value={dev.deviceId}>
+                                  {dev.label || `Speaker ${idx + 1}`}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <div className="rounded-lg border border-[#262626] bg-black px-2.5 py-1.5 text-[11px] text-[#707070]">
+                              Uses system default audio output
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Leave voice (32px ghost) */}
+                  <button
+                    type="button"
+                    onClick={voice.leaveVoice}
+                    className="flex h-8 w-8 items-center justify-center rounded-lg text-[#A8A8A8] transition-colors hover:bg-[#1F1F1F] hover:text-[#F2685A]"
+                    title="Leave voice chat"
+                  >
+                    <PhoneOff className="h-4 w-4" />
+                  </button>
+                </>
+              ) : isConnectingVoice ? (
+                <button
+                  type="button"
+                  onClick={voice.leaveVoice}
+                  className="flex h-8 w-8 items-center justify-center rounded-lg text-[#A8A8A8] transition-colors hover:bg-[#1F1F1F] hover:text-[#F5F5F5]"
+                  title="Connecting… click to cancel"
+                >
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                </button>
+              ) : voice.roomPeers.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => void voice.joinVoice()}
+                  className="flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-[#F5F5F5] transition-colors hover:bg-[#1F1F1F]"
+                  title={formatVoicePresenceLabel(voice.roomPeers.map((p) => p.userName))}
+                >
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#3DDC97]" />
+                  <Mic className="h-4 w-4 shrink-0 text-[#A8A8A8]" />
+                  <span>{joinVoiceLabel}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void voice.joinVoice()}
+                  className="flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-[#A8A8A8] transition-colors hover:bg-[#1F1F1F] hover:text-[#F5F5F5]"
+                  title="Join room voice chat"
+                >
+                  <Mic className="h-4 w-4 shrink-0" />
+                  <span>Voice</span>
+                </button>
+              )}
+            </div>
           )}
 
-          {player.running && (
-            <button
-              type="button"
-              onClick={() => void window.watchTogether.player.stop()}
-              className="rounded-lg border border-[#2E2E2E] bg-black p-1.5 text-[#9A9A9A] hover:border-[#6B2A2A] hover:text-[#F28B82]"
-              title="Stop player"
-            >
-              <Square className="h-3.5 w-3.5 fill-current" />
-            </button>
+          {canUseVoice && hasMoreMenu && <div className="mx-1 h-4 w-px bg-[#262626]" />}
+
+          {/* More ⋯ menu */}
+          {hasMoreMenu && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => togglePopover('more')}
+                className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${
+                  openPopover === 'more'
+                    ? 'bg-[#1F1F1F] text-[#F5F5F5]'
+                    : 'text-[#A8A8A8] hover:bg-[#1F1F1F] hover:text-[#F5F5F5]'
+                }`}
+                title="More actions"
+              >
+                <MoreHorizontal className="h-4 w-4" />
+              </button>
+
+              {openPopover === 'more' && (
+                <div className="absolute bottom-full right-0 z-40 mb-2 w-44 rounded-xl border border-[#262626] bg-[#1F1F1F] p-1.5">
+                  {syncPlay.inGroup && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenPopover(null);
+                        voice.leaveVoice();
+                        void window.watchTogether.syncPlay.leaveGroup();
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[#F5F5F5] transition-colors hover:bg-[#262626] hover:text-[#F2685A]"
+                    >
+                      <LogOut className="h-3.5 w-3.5 shrink-0" />
+                      <span>Leave room</span>
+                    </button>
+                  )}
+
+                  {player.running && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenPopover(null);
+                        void window.watchTogether.player.stop();
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[#F5F5F5] transition-colors hover:bg-[#262626] hover:text-[#F2685A]"
+                    >
+                      <Square className="h-3.5 w-3.5 shrink-0 fill-current" />
+                      <span>Stop player</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
           )}
         </div>
       </div>
