@@ -1,8 +1,10 @@
-import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, safeStorage, session, shell } from 'electron';
 import { autoUpdater } from 'electron-updater';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { isJellyfinAuthError, resolveStartupSession } from '../shared/offline-mode';
+import { normalizeVoiceDeviceName, type VoiceConnectionConfig } from '../shared/voice';
 import type {
   AppSettings,
   AuthSession,
@@ -616,6 +618,22 @@ function registerIpcHandlers(): void {
       await shell.openExternal(target);
     }
   });
+
+  // Voice Chat
+  ipcMain.handle('voice:getConfig', (): VoiceConnectionConfig => {
+    const settings = storage.getSettings();
+    const secrets = storage.getSecrets();
+    const token = process.env.WT_TEST_TOKEN || secrets.jellyfinToken || null;
+    const hostLabel = os.hostname().replace(/\.local$/i, '').trim();
+    const deviceName = normalizeVoiceDeviceName(
+      hostLabel ? `Watch Together (${hostLabel})` : 'Watch Together',
+    );
+    return {
+      transcoderUrl: settings.transcoderUrl,
+      jellyfinToken: token,
+      deviceName,
+    };
+  });
 }
 
 function createWindow(): void {
@@ -692,6 +710,18 @@ if (!gotLock) {
 
     registerIpcHandlers();
     setupAutoUpdater();
+
+    session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+      if (permission === 'media' || permission === 'mediaKeySystem') {
+        callback(true);
+        return;
+      }
+      callback(false);
+    });
+    session.defaultSession.setPermissionCheckHandler((_webContents, permission) => {
+      return permission === 'media';
+    });
+
     createWindow();
 
     app.on('activate', () => {

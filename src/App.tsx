@@ -32,6 +32,7 @@ import { MissingDownloadModal } from './components/MissingDownloadModal';
 import { OfflineLibraryView } from './components/OfflineLibraryView';
 import { SettingsView } from './components/SettingsView';
 import { SyncPlayBar } from './components/SyncPlayBar';
+import { useVoiceChat } from './voice/useVoiceChat';
 
 type NavTab = 'home' | 'discover' | 'downloads' | 'settings';
 
@@ -93,6 +94,13 @@ export const App: React.FC = () => {
       setToast((prev) => (prev === msg ? null : prev));
     }, 3500);
   };
+
+  const voice = useVoiceChat({
+    syncPlay,
+    offline: Boolean(session?.offline),
+    authenticated: Boolean(session),
+    onToast: showToast,
+  });
 
   useEffect(() => {
     let active = true;
@@ -193,6 +201,7 @@ export const App: React.FC = () => {
   };
 
   const handleLogout = async () => {
+    voice.leaveVoice();
     await window.watchTogether.auth.logout();
     setSession(null);
     setTab('home');
@@ -461,7 +470,14 @@ export const App: React.FC = () => {
       </div>
 
       {/* Bottom Now Playing / SyncPlay Dock */}
-      <SyncPlayBar player={player} syncPlay={syncPlay} downloads={downloads} />
+      <SyncPlayBar
+        player={player}
+        syncPlay={syncPlay}
+        downloads={downloads}
+        currentUsername={session.username}
+        offline={isOffline}
+        voice={voice}
+      />
 
       {/* Item Detail Modal */}
       {selectedItem && (

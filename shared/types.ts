@@ -1,3 +1,5 @@
+import type { VoiceConnectionConfig } from './voice';
+
 export const TICKS_PER_SECOND = 10_000_000;
 export const TICKS_PER_MS = 10_000;
 
@@ -435,6 +437,9 @@ export interface WatchTogetherApi {
     installNow: () => Promise<void>;
     openDownload: (url?: string) => Promise<void>;
     onStateChanged: (cb: (state: UpdateState) => void) => () => void;
+  };
+  voice: {
+    getConfig: () => Promise<VoiceConnectionConfig>;
   };
   platform: string;
 }

@@ -93,6 +93,9 @@ const api: WatchTogetherApi = {
     openDownload: (url) => ipcRenderer.invoke('updates:openDownload', url),
     onStateChanged: (cb) => subscribe<UpdateState>('updates:state', cb),
   },
+  voice: {
+    getConfig: () => ipcRenderer.invoke('voice:getConfig'),
+  },
   platform: process.platform,
 };
 

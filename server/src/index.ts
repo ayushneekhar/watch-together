@@ -3,9 +3,11 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { parseClientRangeHeader } from '../../shared/download-utils';
+import { isLoopbackAddress } from '../../shared/voice';
 import { JellyfinAuthValidator } from './auth';
 import { TranscodeLruCache, type TranscodeProfile } from './cache';
 import { TranscoderManager } from './transcoder';
+import { VoiceSignalingServer } from './voice';
 
 const HOST = process.env.HOST || '127.0.0.1';
 const PORT = Number(process.env.PORT || 8925);
@@ -20,14 +22,34 @@ const MAX_CACHE_BYTES = Number(
   process.env.MAX_CACHE_BYTES || 20 * 1024 * 1024 * 1024, // 20 GiB
 );
 
-function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+function sendJson(
+  res: http.ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders?: http.OutgoingHttpHeaders,
+): void {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(payload),
     'Cache-Control': 'no-store',
+    ...extraHeaders,
   });
   res.end(payload);
+}
+
+const VOICE_CORS_HEADERS: http.OutgoingHttpHeaders = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, OPTIONS',
+  'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Emby-Token, X-Jellyfin-Token',
+};
+
+function isDirectLoopbackRequest(req: http.IncomingMessage): boolean {
+  if (!isLoopbackAddress(req.socket.remoteAddress)) return false;
+  // Reverse-proxied Tailscale/HTTP requests arrive over 127.0.0.1 with forwarding headers;
+  // require Jellyfin auth for those while allowing direct same-host callers like pc-api.
+  if (req.headers['x-forwarded-for'] || req.headers.forwarded) return false;
+  return true;
 }
 
 async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
@@ -63,6 +85,7 @@ export function createTranscoderServer(opts?: {
     ffprobePath: opts?.ffprobePath || FFPROBE_PATH,
     cache,
   });
+  const voice = new VoiceSignalingServer({ auth });
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -78,6 +101,31 @@ export function createTranscoderServer(opts?: {
           maxCacheBytes: cache.maxBytes,
           activeJobs: transcoder.getActiveCount(),
         });
+        return;
+      }
+
+      // CORS preflight for voice presence endpoint
+      if (method === 'OPTIONS' && pathname === '/api/voice/rooms') {
+        res.writeHead(204, VOICE_CORS_HEADERS);
+        res.end();
+        return;
+      }
+
+      // GET /api/voice/rooms — allow direct loopback OR valid Jellyfin token
+      if (method === 'GET' && pathname === '/api/voice/rooms') {
+        if (!isDirectLoopbackRequest(req)) {
+          const token = auth.extractToken(req, url);
+          if (!token) {
+            sendJson(res, 401, { error: 'Missing Jellyfin token' }, VOICE_CORS_HEADERS);
+            return;
+          }
+          const user = await auth.validateToken(token);
+          if (!user) {
+            sendJson(res, 401, { error: 'Invalid Jellyfin token' }, VOICE_CORS_HEADERS);
+            return;
+          }
+        }
+        sendJson(res, 200, { rooms: voice.getRoomsSnapshot() }, VOICE_CORS_HEADERS);
         return;
       }
 
@@ -209,7 +257,12 @@ export function createTranscoderServer(opts?: {
     }
   });
 
-  return { server, transcoder, cache, auth };
+  voice.attach(server);
+  server.on('close', () => {
+    void voice.close();
+  });
+
+  return { server, transcoder, cache, auth, voice };
 }
 
 if (require.main === module) {

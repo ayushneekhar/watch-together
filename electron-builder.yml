@@ -39,6 +39,8 @@ mac:
   icon: build/icon.icns
   hardenedRuntime: false
   gatekeeperAssess: false
+  extendInfo:
+    NSMicrophoneUsageDescription: Watch Together uses your microphone for voice chat during SyncPlay sessions.
   target:
     - target: dmg
       arch:

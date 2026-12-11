@@ -15,5 +15,5 @@
     "resolveJsonModule": true,
     "sourceMap": true
   },
-  "include": ["server/src/**/*.ts", "shared/download-utils.ts", "shared/format.ts"]
+  "include": ["server/src/**/*.ts", "shared/download-utils.ts", "shared/format.ts", "shared/voice.ts"]
 }
