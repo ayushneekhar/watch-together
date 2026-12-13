@@ -13,6 +13,13 @@ import {
   type TimeSyncSample,
 } from '../shared/syncplay-engine';
 import { enrichSyncPlayGroups } from '../shared/syncplay-enrichment';
+import {
+  findEmbeddedMpvSubTrack,
+  formatSubtitleTrackTitle,
+  isBitmapSubtitleStream,
+  mapEmbeddedMpvSubToJellyfinIndex,
+  mapMpvAudioToJellyfinIndex,
+} from '../shared/subtitle-tracks';
 import type {
   DownloadedSubtitle,
   MediaItem,
@@ -61,6 +68,13 @@ export class SyncPlayManager extends EventEmitter {
   private pendingRemoteSubIndex: number | null = null;
   private injectedSubPaths = new Set<string>();
   private injectedSubPathsByIndex = new Map<number, string>();
+  /** Bumped on every remote subtitle request; stale async completions compare against it. */
+  private subRequestSeq = 0;
+  /** Last applied `Version` token per Jellyfin subtitle stream index. */
+  private remoteSubVersions = new Map<number, string>();
+  /** The playing file is a Watch Together transcode (bitmap subtitles were dropped). */
+  private activeSourceTranscoded = false;
+  private trackReportTimer: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly jellyfin: JellyfinClient,
@@ -138,6 +152,8 @@ export class SyncPlayManager extends EventEmitter {
     if (this.driftTimer) clearInterval(this.driftTimer);
     if (this.progressTimer) clearInterval(this.progressTimer);
     if (this.reconnectRecoveryTimer) clearTimeout(this.reconnectRecoveryTimer);
+    if (this.trackReportTimer) clearTimeout(this.trackReportTimer);
+    this.trackReportTimer = null;
     this.timeSyncTimer = null;
     this.groupPollTimer = null;
     this.driftTimer = null;
@@ -219,6 +235,14 @@ export class SyncPlayManager extends EventEmitter {
       } else {
         void this.jellyfin.syncPlayReady(payload).catch(() => {});
       }
+    });
+
+    this.mpv.on('sub-track-changed', () => {
+      this.handleLocalSubTrackChange();
+    });
+
+    this.mpv.on('audio-track-changed', () => {
+      this.scheduleTrackReport();
     });
 
     this.mpv.on('exit', (info: { itemId: string | null; positionSec: number }) => {
@@ -414,7 +438,7 @@ export class SyncPlayManager extends EventEmitter {
     const local = this.downloads.findCompletedByItemId(itemId);
     let item: MediaItem;
     try {
-      item = await this.jellyfin.getItem(itemId);
+      item = await this.jellyfin.getItem(itemId, { mediaSourceId: local?.mediaSourceId });
     } catch (err) {
       if (local) {
         item = downloadEntryToMediaItem(local);
@@ -441,6 +465,7 @@ export class SyncPlayManager extends EventEmitter {
       item,
       localPath: local?.filePath,
       localSubtitles: local?.subtitles,
+      transcoded: Boolean(local && local.quality !== 'original'),
       startSec,
       startPaused: false,
     });
@@ -745,14 +770,14 @@ export class SyncPlayManager extends EventEmitter {
     this.loadingQueueItem = true;
 
     try {
-      const item = await this.jellyfin.getItem(itemId);
+      const local = this.downloads.findCompletedByItemId(itemId);
+      const item = await this.jellyfin.getItem(itemId, { mediaSourceId: local?.mediaSourceId });
       this.state.currentItemTitle =
         item.type === 'Episode' && item.seriesName
           ? `${item.seriesName} — ${item.name}`
           : item.name;
       this.emitState();
 
-      const local = this.downloads.findCompletedByItemId(itemId);
       if (!local && !this.allowedStreamItemIds.has(itemId)) {
         const mbps = await this.jellyfin.measureThroughputMbps(item.id);
         const advice = evaluatePlaybackRecommendation({
@@ -806,6 +831,7 @@ export class SyncPlayManager extends EventEmitter {
           item,
           localPath: local?.filePath,
           localSubtitles: local?.subtitles,
+          transcoded: Boolean(local && local.quality !== 'original'),
           startSec,
           startPaused: true,
         });
@@ -949,15 +975,23 @@ export class SyncPlayManager extends EventEmitter {
   async handleGeneralCommand(cmd: JellyfinGeneralCommand): Promise<void> {
     const parsed = parseSetSubtitleStreamIndexCommand(cmd);
     if (!parsed.matched) return;
-    await this.handleRemoteSubtitleIndex(parsed.index);
+    await this.handleRemoteSubtitleIndex(parsed.index, {
+      reload: parsed.reload,
+      version: parsed.version,
+    });
   }
 
-  private async handleRemoteSubtitleIndex(index: number): Promise<void> {
+  private async handleRemoteSubtitleIndex(
+    index: number,
+    opts: { reload?: boolean; version?: string } = {},
+  ): Promise<void> {
     if (!this.mpv.isRunning()) return;
     const itemId = this.activeMediaItem?.id || this.mpv.getState().itemId;
     if (!itemId) return;
 
     if (index < 0) {
+      // Invalidate any in-flight load so it cannot re-enable subtitles after "Off"
+      this.subRequestSeq++;
       const alreadyOff =
         this.activeRemoteSubIndex === -1 && this.mpv.getState().activeSubId === null;
       this.activeRemoteSubIndex = -1;
@@ -971,91 +1005,161 @@ export class SyncPlayManager extends EventEmitter {
       return;
     }
 
-    if (this.pendingRemoteSubIndex === index) return;
-    if (this.activeRemoteSubIndex === index && this.mpv.getState().activeSubId !== null) return;
+    const versionChanged =
+      opts.version !== undefined && this.remoteSubVersions.get(index) !== opts.version;
+    const forceReload = opts.reload === true || versionChanged;
 
+    if (!forceReload) {
+      if (this.pendingRemoteSubIndex === index) return;
+      if (this.activeRemoteSubIndex === index && this.mpv.getState().activeSubId !== null) return;
+    }
+
+    const seq = ++this.subRequestSeq;
+    const isCurrent = () => seq === this.subRequestSeq && this.isPlayingItem(itemId);
     this.pendingRemoteSubIndex = index;
     try {
-      const item = await this.jellyfin.getItem(itemId, { timeoutMs: 8_000 });
-      if (!this.isPlayingItem(itemId)) return;
+      const item = await this.jellyfin.getItem(itemId, {
+        timeoutMs: 8_000,
+        mediaSourceId: this.activeMediaItem?.mediaSourceId,
+      });
+      if (!isCurrent()) return;
+      if (this.activeMediaItem?.id === itemId && item.streams && item.streams.length > 0) {
+        this.activeMediaItem = { ...this.activeMediaItem, streams: item.streams };
+      }
 
       const stream = item.streams?.find((s) => s.type === 'Subtitle' && s.index === index);
       if (!stream) return;
 
       const label = formatSubtitleLabel(stream);
+      const labels = { title: formatSubtitleTrackTitle(stream), lang: stream.language };
 
-      // If this exact stream was already injected/loaded in mpv, select it directly without duplicating
-      const knownPath = this.injectedSubPathsByIndex.get(index);
-      if (knownPath) {
-        const existingTrack = this.findLoadedExternalSubTrack(knownPath);
-        if (existingTrack) {
-          await this.mpv.setSubTrack(existingTrack.id);
-          this.activeRemoteSubIndex = index;
-          this.state.lastEventMessage = `Subtitles: ${label}`;
-          this.emitState();
-          void this.mpv.showOsd(`Subtitles: ${label}`, 2500);
+      // 1. Embedded tracks already inside the playing file: select them directly. This avoids
+      //    duplicate HTTP-extracted tracks and keeps ASS styling/fonts from MKV attachments.
+      if (!stream.isExternal) {
+        const target = findEmbeddedMpvSubTrack(stream, item.streams, this.mpv.getState().tracks, {
+          transcoded: this.activeSourceTranscoded,
+        });
+        if (target) {
+          await this.mpv.setSubTrack(target.id);
+          if (!isCurrent()) return;
+          this.markRemoteSubtitleActive(index, label);
           return;
         }
       }
 
-      const canDownloadText = stream.isTextSubtitleStream !== false || Boolean(stream.deliveryUrl);
-      if (canDownloadText && typeof this.downloads.downloadSubtitleForItem === 'function') {
-        try {
-          const downloaded = await this.downloads.downloadSubtitleForItem(item, stream, {
-            timeoutMs: 12_000,
-          });
-          if (!this.isPlayingItem(itemId)) return;
-          if (downloaded) {
-            const existingTrack = this.findLoadedExternalSubTrack(downloaded.filePath);
-            if (existingTrack) {
-              await this.mpv.setSubTrack(existingTrack.id);
-            } else {
-              await this.mpv.addSubtitle(downloaded.filePath, true);
-              this.injectedSubPaths.add(path.resolve(downloaded.filePath));
-            }
-            this.injectedSubPathsByIndex.set(index, downloaded.filePath);
-            this.activeRemoteSubIndex = index;
-            this.state.lastEventMessage = `Subtitles: ${label}`;
-            this.emitState();
-            void this.mpv.showOsd(`Subtitles: ${label}`, 2500);
-            return;
-          }
-        } catch {
-          // Fall through to embedded track matching if applicable
-        }
+      // 2. External subtitle already loaded in mpv and unchanged on the server
+      const knownPath = this.injectedSubPathsByIndex.get(index);
+      const knownTrack = knownPath ? this.findLoadedExternalSubTrack(knownPath) : undefined;
+      if (knownTrack && !forceReload) {
+        await this.mpv.setSubTrack(knownTrack.id);
+        if (!isCurrent()) return;
+        this.markRemoteSubtitleActive(index, label);
+        return;
       }
 
-      // Embedded subtitle fallback (e.g., bitmap PGS/VobSub or if Jellyfin extraction failed)
-      if (!stream.isExternal) {
-        const embeddedJellyfinSubs = (item.streams || []).filter(
-          (s) => s.type === 'Subtitle' && !s.isExternal,
-        );
-        const ordinal = embeddedJellyfinSubs.findIndex((s) => s.index === stream.index);
-        const embeddedMpvSubs = this.mpv
-          .getState()
-          .tracks.filter((t) => t.type === 'sub' && !t.external);
-        const target =
-          (ordinal >= 0 ? embeddedMpvSubs[ordinal] : undefined) ||
-          (stream.language
-            ? embeddedMpvSubs.find(
-                (t) => t.lang?.toLowerCase() === stream.language?.toLowerCase(),
-              )
-            : undefined);
-        if (target) {
-          await this.mpv.setSubTrack(target.id);
-          this.activeRemoteSubIndex = index;
-          this.state.lastEventMessage = `Subtitles: ${label}`;
-          this.emitState();
-          void this.mpv.showOsd(`Subtitles: ${label}`, 2500);
-        }
+      // 3. Download (re-download when the server copy was modified) and load or reload it
+      const canDownloadText = !isBitmapSubtitleStream(stream) || Boolean(stream.deliveryUrl);
+      if (!canDownloadText || typeof this.downloads.downloadSubtitleForItem !== 'function') return;
+
+      const downloaded = await this.downloads
+        .downloadSubtitleForItem(item, stream, {
+          timeoutMs: 12_000,
+          forceRedownload: forceReload,
+        })
+        .catch(() => null);
+      if (!isCurrent() || !downloaded) return;
+
+      this.injectedSubPathsByIndex.set(index, downloaded.filePath);
+      const loadedTrack = this.findLoadedExternalSubTrack(downloaded.filePath);
+      if (forceReload && (knownTrack || loadedTrack)) {
+        await this.mpv.reloadSubtitle((knownTrack || loadedTrack)!.id, downloaded.filePath, true, labels);
+      } else if (loadedTrack) {
+        await this.mpv.setSubTrack(loadedTrack.id);
+      } else {
+        await this.mpv.addSubtitle(downloaded.filePath, true, labels);
       }
+      this.injectedSubPaths.add(path.resolve(downloaded.filePath));
+      if (opts.version !== undefined) this.remoteSubVersions.set(index, opts.version);
+      if (!isCurrent()) return;
+      this.markRemoteSubtitleActive(index, label, forceReload);
     } catch {
       // Best-effort: never disrupt active playback if remote subtitle fetch fails
     } finally {
-      if (this.pendingRemoteSubIndex === index) {
+      if (seq === this.subRequestSeq && this.pendingRemoteSubIndex === index) {
         this.pendingRemoteSubIndex = null;
       }
     }
+  }
+
+  private markRemoteSubtitleActive(index: number, label: string, reloaded = false): void {
+    this.activeRemoteSubIndex = index;
+    const text = reloaded ? `Subtitles updated: ${label}` : `Subtitles: ${label}`;
+    this.state.lastEventMessage = text;
+    this.emitState();
+    void this.mpv.showOsd(text, 2500);
+  }
+
+  /** Jellyfin subtitle stream index of mpv's active track; -1 when off, undefined if unknown. */
+  private resolveActiveSubtitleStreamIndex(): number | undefined {
+    const p = this.mpv.getState();
+    const tracks = p.tracks || [];
+    if (tracks.length === 0) return undefined;
+    if (p.activeSubId === null || p.activeSubId === undefined) return -1;
+    const track = tracks.find((t) => t.type === 'sub' && t.id === p.activeSubId);
+    if (!track) return undefined;
+    if (track.external) {
+      if (!track.externalFilename) return undefined;
+      const resolved = path.resolve(track.externalFilename);
+      for (const [idx, filePath] of this.injectedSubPathsByIndex) {
+        if (path.resolve(filePath) === resolved) return idx;
+      }
+      return undefined;
+    }
+    return mapEmbeddedMpvSubToJellyfinIndex(track, this.activeMediaItem?.streams, tracks, {
+      transcoded: this.activeSourceTranscoded,
+    });
+  }
+
+  /** Jellyfin audio stream index of mpv's active audio track, undefined if unknown. */
+  private resolveActiveAudioStreamIndex(): number | undefined {
+    const p = this.mpv.getState();
+    const tracks = p.tracks || [];
+    if (p.activeAudioId === null || p.activeAudioId === undefined) return undefined;
+    const track = tracks.find((t) => t.type === 'audio' && t.id === p.activeAudioId);
+    if (!track) return undefined;
+    return mapMpvAudioToJellyfinIndex(track, this.activeMediaItem?.streams, tracks);
+  }
+
+  private trackIndicesForReport(): { AudioStreamIndex?: number; SubtitleStreamIndex?: number } {
+    const out: { AudioStreamIndex?: number; SubtitleStreamIndex?: number } = {};
+    const audio = this.resolveActiveAudioStreamIndex();
+    const sub = this.resolveActiveSubtitleStreamIndex();
+    if (audio !== undefined) out.AudioStreamIndex = audio;
+    if (sub !== undefined) out.SubtitleStreamIndex = sub;
+    return out;
+  }
+
+  /**
+   * mpv's `sid` changed (SyncPlayBar pick, mpv `j` key, or our own remote switch). Keep
+   * `activeRemoteSubIndex` in sync so a later remote command for the previous index is not
+   * ignored as a duplicate, and report the new track to Jellyfin.
+   */
+  private handleLocalSubTrackChange(): void {
+    const itemId = this.mpv.getState().itemId;
+    if (!this.activeMediaItem || this.activeMediaItem.id !== itemId) return;
+    // A remote switch in flight sets the index itself once it finishes
+    if (this.pendingRemoteSubIndex === null) {
+      this.activeRemoteSubIndex = this.resolveActiveSubtitleStreamIndex() ?? null;
+    }
+    this.scheduleTrackReport();
+  }
+
+  private scheduleTrackReport(): void {
+    if (this.trackReportTimer) clearTimeout(this.trackReportTimer);
+    this.trackReportTimer = setTimeout(() => {
+      this.trackReportTimer = null;
+      void this.reportProgressTick();
+    }, 150);
   }
 
   private findLoadedExternalSubTrack(filePath: string) {
@@ -1076,25 +1180,59 @@ export class SyncPlayManager extends EventEmitter {
   }
 
   private resetSubtitleTracking(): void {
+    this.subRequestSeq++;
     this.activeRemoteSubIndex = null;
     this.pendingRemoteSubIndex = null;
     this.injectedSubPaths.clear();
     this.injectedSubPathsByIndex.clear();
+    this.remoteSubVersions.clear();
   }
 
+  /**
+   * Load Jellyfin external subtitles that mpv was not launched with: new server-side
+   * sidecars for local copies, and every external sidecar when streaming (the static
+   * stream only carries embedded tracks). Runs in the background whenever online.
+   */
   private async syncNewExternalSubtitlesOnLaunch(item: MediaItem): Promise<void> {
     if (!this.jellyfin.getAccessToken()) return;
     if (typeof this.downloads.syncNewExternalSubtitles !== 'function') return;
     try {
-      const freshItem = item.streams
-        ? item
-        : await this.jellyfin.getItem(item.id, { timeoutMs: 3_000 });
+      // Offline-built or cached items may carry no (or an empty) stream list
+      const freshItem =
+        item.streams && item.streams.length > 0
+          ? item
+          : await this.jellyfin.getItem(item.id, {
+              timeoutMs: 3_000,
+              mediaSourceId: item.mediaSourceId,
+            });
       if (!this.isPlayingItem(item.id)) return;
+      if (
+        this.activeMediaItem?.id === item.id &&
+        !(this.activeMediaItem.streams && this.activeMediaItem.streams.length > 0) &&
+        freshItem.streams &&
+        freshItem.streams.length > 0
+      ) {
+        this.activeMediaItem = { ...this.activeMediaItem, streams: freshItem.streams };
+      }
 
       const added = await this.downloads.syncNewExternalSubtitles(freshItem, {
         timeoutMs: 3_000,
       });
-      if (added.length === 0 || !this.isPlayingItem(item.id)) return;
+      if (!this.isPlayingItem(item.id)) return;
+
+      // Linked sidecars loaded at launch may only now be matched to a Jellyfin stream index
+      const entry = this.downloads.findCompletedByItemId?.(item.id);
+      for (const sub of entry?.subtitles || []) {
+        if (
+          sub.streamIndex !== undefined &&
+          !this.injectedSubPathsByIndex.has(sub.streamIndex) &&
+          this.injectedSubPaths.has(path.resolve(sub.filePath))
+        ) {
+          this.injectedSubPathsByIndex.set(sub.streamIndex, sub.filePath);
+        }
+      }
+
+      if (added.length === 0) return;
 
       await this.mpv.waitUntilReady(5_000).catch(() => {});
       if (!this.isPlayingItem(item.id)) return;
@@ -1103,11 +1241,18 @@ export class SyncPlayManager extends EventEmitter {
       for (const sub of added) {
         const resolved = path.resolve(sub.filePath);
         if (this.injectedSubPaths.has(resolved)) continue;
-        await this.mpv.addSubtitle(sub.filePath, false);
+        const stream =
+          sub.streamIndex !== undefined
+            ? freshItem.streams?.find((s) => s.type === 'Subtitle' && s.index === sub.streamIndex)
+            : undefined;
+        const labels = stream
+          ? { title: formatSubtitleTrackTitle(stream), lang: stream.language }
+          : { title: sub.title, lang: sub.language && sub.language !== 'und' ? sub.language : undefined };
         this.injectedSubPaths.add(resolved);
         if (sub.streamIndex !== undefined) {
           this.injectedSubPathsByIndex.set(sub.streamIndex, sub.filePath);
         }
+        await this.mpv.addSubtitle(sub.filePath, false, labels);
         injectedCount++;
       }
 
@@ -1127,6 +1272,8 @@ export class SyncPlayManager extends EventEmitter {
     item: MediaItem;
     localPath?: string;
     localSubtitles?: DownloadedSubtitle[];
+    /** The local file is a Watch Together transcode (not the original). */
+    transcoded?: boolean;
     startSec: number;
     startPaused: boolean;
   }): Promise<void> {
@@ -1140,12 +1287,13 @@ export class SyncPlayManager extends EventEmitter {
         ? `${params.item.seriesName} — ${params.item.name}`
         : params.item.name;
 
-    const externalSubtitles = (params.localSubtitles || []).map((s) => s.filePath);
+    const localSubtitles: DownloadedSubtitle[] = [];
+    const seenSubPaths = new Set<string>();
     for (const sub of params.localSubtitles || []) {
-      this.injectedSubPaths.add(path.resolve(sub.filePath));
-      if (sub.streamIndex !== undefined) {
-        this.injectedSubPathsByIndex.set(sub.streamIndex, sub.filePath);
-      }
+      const resolved = path.resolve(sub.filePath);
+      if (seenSubPaths.has(resolved)) continue;
+      seenSubPaths.add(resolved);
+      localSubtitles.push(sub);
     }
 
     await this.mpv.open({
@@ -1155,9 +1303,18 @@ export class SyncPlayManager extends EventEmitter {
       sourceMode,
       startSec: params.startSec,
       startPaused: params.startPaused,
-      externalSubtitles,
+      externalSubtitles: localSubtitles.map((s) => s.filePath),
     });
 
+    // Register after open(): stopping the previous mpv emits 'exit', which resets tracking
+    this.resetSubtitleTracking();
+    for (const sub of localSubtitles) {
+      this.injectedSubPaths.add(path.resolve(sub.filePath));
+      if (sub.streamIndex !== undefined) {
+        this.injectedSubPathsByIndex.set(sub.streamIndex, sub.filePath);
+      }
+    }
+    this.activeSourceTranscoded = Boolean(params.localPath && params.transcoded);
     this.activeMediaItem = params.item;
     this.activePlaySessionId = crypto.randomUUID();
     await this.jellyfin
@@ -1167,12 +1324,12 @@ export class SyncPlayManager extends EventEmitter {
         PositionTicks: secondsToTicks(params.startSec),
         IsPaused: params.startPaused,
         PlaySessionId: this.activePlaySessionId,
+        ...this.trackIndicesForReport(),
       })
       .catch(() => {});
 
-    if (params.localPath) {
-      void this.syncNewExternalSubtitlesOnLaunch(params.item);
-    }
+    // Local and streaming playback both pick up Jellyfin external sidecars when online
+    void this.syncNewExternalSubtitlesOnLaunch(params.item);
   }
 
   private async reportProgressTick(): Promise<void> {
@@ -1192,6 +1349,7 @@ export class SyncPlayManager extends EventEmitter {
           PositionTicks: positionTicks,
           IsPaused: p.paused,
           PlaySessionId: this.activePlaySessionId,
+          ...this.trackIndicesForReport(),
         });
         reportedOnline = true;
       } catch {

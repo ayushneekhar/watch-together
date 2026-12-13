@@ -7,6 +7,7 @@ import { sanitizeFilename } from '../../shared/download-utils';
 import type { ResolvedMediaItem } from './auth';
 import { TranscodeLruCache, type CacheEntry, type TranscodeProfile } from './cache';
 import { buildDriveObjectName } from '../../shared/drive';
+import { TEXT_SUB_CONVERT_CODECS, TEXT_SUB_COPY_CODECS } from '../../shared/subtitle-codecs';
 import type { DriveUploader, DriveUploadHandle } from './drive';
 
 const execFileAsync = promisify(execFile);
@@ -96,9 +97,6 @@ function parseFrameRate(rate?: string): number {
   const f = Number(rate);
   return Number.isFinite(f) && f >= 10 && f <= 120 ? f : 24;
 }
-
-const TEXT_SUB_COPY_CODECS = new Set(['ass', 'ssa', 'subrip', 'srt', 'webvtt']);
-const TEXT_SUB_CONVERT_CODECS = new Set(['mov_text', 'text', 'ttml']);
 
 export interface TranscoderOptions {
   ffmpegPath: string;
@@ -488,7 +486,9 @@ export class TranscoderManager {
       '0:a?',
     );
 
-    // Map text subtitle streams explicitly so bitmap subs never break MKV remux or bloat size
+    // Map text subtitle streams explicitly so bitmap subs never break MKV remux or bloat size.
+    // Clients apply the same codec rule (shared/subtitle-codecs.ts) to map Jellyfin subtitle
+    // indices onto this output, and match by the language/title/forced metadata ffmpeg keeps.
     const streams = probe.streams || [];
     const subCodecArgs: string[] = [];
     let outSubIdx = 0;

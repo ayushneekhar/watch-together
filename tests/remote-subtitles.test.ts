@@ -325,7 +325,10 @@ describe('SyncPlayManager live remote subtitle push & launch-time sync', () => {
     });
 
     expect(downloads.downloadSubtitleForItem).toHaveBeenCalledTimes(1);
-    expect(mpv.addSubtitle).toHaveBeenCalledWith('/tmp/Dune.eng.3.srt', true);
+    expect(mpv.addSubtitle).toHaveBeenCalledWith('/tmp/Dune.eng.3.srt', true, {
+      title: 'English · External',
+      lang: 'eng',
+    });
     expect(mpv.showOsd).toHaveBeenCalledWith('Subtitles: English', 2500);
     expect(manager.getState().lastEventMessage).toBe('Subtitles: English');
 
@@ -425,7 +428,10 @@ describe('SyncPlayManager live remote subtitle push & launch-time sync', () => {
     await new Promise((r) => setTimeout(r, 20));
 
     expect(downloads.syncNewExternalSubtitles).toHaveBeenCalledTimes(1);
-    expect(mpv.addSubtitle).toHaveBeenCalledWith('/tmp/dune.eng.5.srt', false);
+    expect(mpv.addSubtitle).toHaveBeenCalledWith('/tmp/dune.eng.5.srt', false, {
+      title: 'English (New) · External',
+      lang: 'eng',
+    });
     expect(mpv.showOsd).toHaveBeenCalledWith('Subtitles synced: English (New)', 2500);
   });
 });

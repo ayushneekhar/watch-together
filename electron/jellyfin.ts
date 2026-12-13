@@ -81,14 +81,51 @@ export interface JellyfinGeneralCommand {
 
 export type ParsedSubtitleStreamCommand =
   | { matched: false }
-  | { matched: true; index: number };
+  | {
+      matched: true;
+      index: number;
+      /** Sender says the track at this index changed on the server; reload it. */
+      reload?: boolean;
+      /** Opaque version token for the subtitle file at this index. */
+      version?: string;
+    };
+
+function parseBooleanArg(raw: unknown): boolean {
+  if (typeof raw === 'boolean') return raw;
+  if (typeof raw === 'number') return raw !== 0;
+  if (typeof raw === 'string') return /^(true|1|yes)$/i.test(raw.trim());
+  return false;
+}
+
+function parseVersionArg(raw: unknown): string | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw);
+  if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  return undefined;
+}
 
 /**
  * Parse a Jellyfin WebSocket `GeneralCommand` payload for `SetSubtitleStreamIndex`.
  * Returns `{ matched: true, index }` where `index < 0` means disable subtitles,
- * or `{ matched: false }` for unrelated or malformed commands.
+ * or `{ matched: false }` for unrelated or malformed commands. Optional `Reload` /
+ * `Version` arguments flag that the subtitle at an unchanged index was modified.
  */
 export function parseSetSubtitleStreamIndexCommand(data: unknown): ParsedSubtitleStreamCommand {
+  const base = parseSubtitleIndexOnly(data);
+  if (!base.matched || base.index < 0) return base;
+  const record = data as Record<string, unknown>;
+  const rawArgs = record.Arguments ?? record.arguments;
+  const args =
+    rawArgs && typeof rawArgs === 'object' ? (rawArgs as Record<string, unknown>) : {};
+  const result: ParsedSubtitleStreamCommand = { matched: true, index: base.index };
+  if (parseBooleanArg(args.Reload ?? args.reload)) result.reload = true;
+  const version = parseVersionArg(args.Version ?? args.version);
+  if (version !== undefined) result.version = version;
+  return result;
+}
+
+function parseSubtitleIndexOnly(
+  data: unknown,
+): { matched: false } | { matched: true; index: number } {
   if (!data || typeof data !== 'object') return { matched: false };
   const record = data as Record<string, unknown>;
   const rawName = record.Name ?? record.name;
@@ -122,6 +159,19 @@ export function parseSetSubtitleStreamIndexCommand(data: unknown): ParsedSubtitl
   return { matched: false };
 }
 
+export interface PlaybackReportPayload {
+  ItemId: string;
+  MediaSourceId?: string;
+  PositionTicks: number;
+  IsPaused: boolean;
+  PlaySessionId: string;
+  CanSeek?: boolean;
+  /** Jellyfin audio stream index of the active mpv audio track. */
+  AudioStreamIndex?: number;
+  /** Jellyfin subtitle stream index of the active mpv subtitle track (-1 = off). */
+  SubtitleStreamIndex?: number;
+}
+
 export const JELLYFIN_SESSION_CAPABILITIES = {
   PlayableMediaTypes: ['Video'],
   SupportedCommands: ['PlayState', 'Play', 'SetSubtitleStreamIndex'],
@@ -141,6 +191,8 @@ interface RawMediaStream {
   IsExternal?: boolean;
   DeliveryUrl?: string;
   IsTextSubtitleStream?: boolean;
+  IsForced?: boolean;
+  Path?: string;
   Width?: number;
   Height?: number;
 }
@@ -349,14 +401,21 @@ export class JellyfinClient extends EventEmitter {
     };
   }
 
-  async getItem(itemId: string, opts?: { timeoutMs?: number }): Promise<MediaItem> {
+  /**
+   * Fetch one item. Pass `mediaSourceId` to map streams/size/container from that media
+   * source (e.g. the version that was downloaded) instead of the first one.
+   */
+  async getItem(
+    itemId: string,
+    opts?: { timeoutMs?: number; mediaSourceId?: string },
+  ): Promise<MediaItem> {
     const uid = encodeURIComponent(this.userId);
     const raw = await this.request<RawBaseItem>(
       `/Users/${uid}/Items/${encodeURIComponent(itemId)}?Fields=Overview,MediaSources,Genres`,
       {},
       { timeoutMs: opts?.timeoutMs },
     );
-    return this.mapItem(raw);
+    return this.mapItem(raw, opts?.mediaSourceId);
   }
 
   async getSeasons(seriesId: string): Promise<MediaItem[]> {
@@ -504,7 +563,7 @@ export class JellyfinClient extends EventEmitter {
       return `${this.serverUrl}${stream.deliveryUrl}`;
     }
     const ext = this.subtitleExtensionForCodec(stream.codec);
-    return `${this.serverUrl}/Videos/${encodeURIComponent(itemId)}/${encodeURIComponent(mediaSourceId)}/Subtitles/${stream.index}/Stream.${ext}`;
+    return `${this.serverUrl}/Videos/${encodeURIComponent(itemId)}/${encodeURIComponent(mediaSourceId)}/Subtitles/${stream.index}/0/Stream.${ext}`;
   }
 
   subtitleExtensionForCodec(codec?: string): string {
@@ -521,14 +580,7 @@ export class JellyfinClient extends EventEmitter {
   }
 
   // --- Playback Session Reporting ---
-  async reportPlaybackStart(payload: {
-    ItemId: string;
-    MediaSourceId?: string;
-    PositionTicks: number;
-    IsPaused: boolean;
-    PlaySessionId: string;
-    CanSeek?: boolean;
-  }): Promise<void> {
+  async reportPlaybackStart(payload: PlaybackReportPayload): Promise<void> {
     await this.request(
       '/Sessions/Playing',
       {
@@ -543,14 +595,7 @@ export class JellyfinClient extends EventEmitter {
     );
   }
 
-  async reportPlaybackProgress(payload: {
-    ItemId: string;
-    MediaSourceId?: string;
-    PositionTicks: number;
-    IsPaused: boolean;
-    PlaySessionId: string;
-    CanSeek?: boolean;
-  }): Promise<void> {
+  async reportPlaybackProgress(payload: PlaybackReportPayload): Promise<void> {
     await this.request(
       '/Sessions/Playing/Progress',
       {
@@ -849,8 +894,11 @@ export class JellyfinClient extends EventEmitter {
     return `${this.serverUrl}/Items/${encodeURIComponent(itemId)}/Images/${type}?${qs.toString()}`;
   }
 
-  private mapItem(raw: RawBaseItem): MediaItem {
-    const ms = raw.MediaSources?.[0];
+  private mapItem(raw: RawBaseItem, preferredMediaSourceId?: string): MediaItem {
+    const ms =
+      (preferredMediaSourceId
+        ? raw.MediaSources?.find((m) => m.Id === preferredMediaSourceId)
+        : undefined) ?? raw.MediaSources?.[0];
     const videoStream = ms?.MediaStreams?.find((s) => s.Type === 'Video');
     const streams: MediaStreamInfo[] | undefined = ms?.MediaStreams?.map((s) => ({
       index: s.Index,
@@ -863,6 +911,8 @@ export class JellyfinClient extends EventEmitter {
       isExternal: s.IsExternal,
       deliveryUrl: s.DeliveryUrl,
       isTextSubtitleStream: s.IsTextSubtitleStream,
+      isForced: s.IsForced,
+      path: s.Path,
     }));
 
     let posterUrl: string | undefined;

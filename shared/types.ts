@@ -52,6 +52,9 @@ export interface MediaStreamInfo {
   isExternal?: boolean;
   deliveryUrl?: string;
   isTextSubtitleStream?: boolean;
+  isForced?: boolean;
+  /** Server-side file path (set for external sidecar subtitles). */
+  path?: string;
 }
 
 export interface MediaItem {
@@ -195,6 +198,7 @@ export interface MpvTrack {
   selected: boolean;
   external?: boolean;
   externalFilename?: string;
+  forced?: boolean;
 }
 
 export interface PlayerState {

@@ -23,7 +23,37 @@ interface RawMpvTrack {
   codec?: string;
   selected?: boolean;
   external?: boolean;
+  forced?: boolean;
   'external-filename'?: string;
+}
+
+export interface MpvSubtitleLabels {
+  /** Track title shown in mpv and the SyncPlayBar (e.g. "English · External"). */
+  title?: string;
+  /** Track language tag (e.g. "eng"). */
+  lang?: string;
+}
+
+/**
+ * Resolve, existence-check and de-duplicate external subtitle paths for `--sub-file=`.
+ * Case-insensitive on Windows/macOS, whose default filesystems are case-insensitive.
+ */
+export function dedupeExternalSubtitlePaths(
+  paths: string[],
+  exists: (p: string) => boolean = fs.existsSync,
+  caseInsensitive = process.platform === 'win32' || process.platform === 'darwin',
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of paths) {
+    if (!raw) continue;
+    const resolved = path.resolve(raw);
+    const key = caseInsensitive ? resolved.toLowerCase() : resolved;
+    if (seen.has(key) || !exists(resolved)) continue;
+    seen.add(key);
+    out.push(resolved);
+  }
+  return out;
 }
 
 export interface MpvOpenOptions {
@@ -182,6 +212,9 @@ export class MpvController extends EventEmitter {
       '--keep-open=yes',
       '--osc=yes',
       '--osd-level=1',
+      // Watch Together passes every subtitle explicitly; mpv's own `<stem>.*.srt` sidecar
+      // auto-loading would duplicate the downloaded/linked subtitles.
+      '--sub-auto=no',
       `--title=Watch Together — ${opts.title}`,
     ];
 
@@ -197,10 +230,8 @@ export class MpvController extends EventEmitter {
     if (opts.startPaused) {
       args.push('--pause');
     }
-    for (const sub of opts.externalSubtitles || []) {
-      if (fs.existsSync(sub)) {
-        args.push(`--sub-file=${sub}`);
-      }
+    for (const sub of dedupeExternalSubtitlePaths(opts.externalSubtitles || [])) {
+      args.push(`--sub-file=${sub}`);
     }
     args.push(opts.source);
 
@@ -309,9 +340,33 @@ export class MpvController extends EventEmitter {
     await this.sendCommand(['set_property', 'sid', trackId]);
   }
 
-  async addSubtitle(filePath: string, select = true): Promise<void> {
+  async addSubtitle(filePath: string, select = true, labels?: MpvSubtitleLabels): Promise<void> {
     if (!filePath || !this.socket || this.socket.destroyed) return;
-    await this.sendCommand(['sub-add', filePath, select ? 'select' : 'auto']);
+    const command: unknown[] = ['sub-add', filePath, select ? 'select' : 'auto'];
+    if (labels?.title || labels?.lang) {
+      command.push(labels.title || path.basename(filePath));
+      if (labels.lang) command.push(labels.lang);
+    }
+    await this.sendCommand(command);
+  }
+
+  /**
+   * Re-read a modified external subtitle file. mpv's `sub-reload` drops the custom title,
+   * so remove the old track and add the file again with its labels.
+   */
+  async reloadSubtitle(
+    trackId: number,
+    filePath: string,
+    select = true,
+    labels?: MpvSubtitleLabels,
+  ): Promise<void> {
+    if (!filePath || !this.socket || this.socket.destroyed) return;
+    try {
+      await this.sendCommand(['sub-remove', trackId]);
+    } catch {
+      // Track already gone; adding the file again is still correct
+    }
+    await this.addSubtitle(filePath, select, labels);
   }
 
   async disableSubtitles(): Promise<void> {
@@ -549,15 +604,25 @@ export class MpvController extends EventEmitter {
           codec: t.codec,
           selected: Boolean(t.selected),
           external: Boolean(t.external),
+          forced: Boolean(t.forced),
           externalFilename: typeof t['external-filename'] === 'string' ? t['external-filename'] : undefined,
         }));
       this.emitState(true);
     } else if (name === 'aid') {
+      const prev = this.state.activeAudioId;
       this.state.activeAudioId = typeof data === 'number' ? data : null;
       this.emitState(true);
+      if (prev !== this.state.activeAudioId) {
+        this.emit('audio-track-changed', this.state.activeAudioId);
+      }
     } else if (name === 'sid') {
+      const prev = this.state.activeSubId;
       this.state.activeSubId = typeof data === 'number' ? data : null;
       this.emitState(true);
+      // Fires for SyncPlayBar picks, mpv's `j` key and our own remote switches alike
+      if (prev !== this.state.activeSubId) {
+        this.emit('sub-track-changed', this.state.activeSubId);
+      }
     }
   }
 
