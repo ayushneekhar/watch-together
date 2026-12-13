@@ -8,6 +8,12 @@ import {
   resolveResumeStrategy,
   sanitizeFilename,
 } from '../shared/download-utils';
+import {
+  applyTranscodeJobSnapshot,
+  isActiveDownloadStatus,
+  type TranscodeJobSnapshot,
+} from '../shared/download-phases';
+import { isTrustedDriveDownloadUrl, parseDriveConfirmPage } from '../shared/drive';
 import { matchFileToLibrary } from '../shared/file-matcher';
 import {
   WATCHED_THRESHOLD_RATIO,
@@ -28,20 +34,12 @@ import type {
 import type { JellyfinClient } from './jellyfin';
 import type { AppStorage } from './storage';
 
-interface TranscodeJobResponse {
-  id: string;
-  itemId: string;
-  profile: '1080p' | '720p';
-  status: 'queued' | 'transcoding' | 'ready' | 'error' | 'cancelled';
-  progress: number;
-  speed?: string;
-  etaSeconds?: number;
-  sizeBytes: number;
-  fileName: string;
-  error?: string;
-}
-
 const MAX_RETRIES = 6;
+/** How many Drive "virus scan" confirmation pages we follow before giving up on Drive. */
+const MAX_DRIVE_CONFIRM_HOPS = 2;
+
+/** Google Drive answered with something other than the file (quota page, error, wrong size). */
+class DriveDownloadError extends Error {}
 
 export class DownloadManager extends EventEmitter {
   private entries = new Map<string, DownloadEntry>();
@@ -69,7 +67,14 @@ export class DownloadManager extends EventEmitter {
         // Local file was deleted externally; skip or mark cancelled
         continue;
       }
-      if (entry.status === 'downloading' || entry.status === 'transcoding') {
+      // `transcoding` is the pre-0.3.2 name for `encoding`
+      const rawStatus = entry.status as string;
+      if (
+        rawStatus === 'downloading' ||
+        rawStatus === 'transcoding' ||
+        rawStatus === 'encoding' ||
+        rawStatus === 'uploading'
+      ) {
         // Re-queue for automatic resume after app restart
         entry.status = 'queued';
         entry.speedBytesPerSec = 0;
@@ -485,11 +490,7 @@ export class DownloadManager extends EventEmitter {
           this.pumpQueue();
           return existing;
         }
-        if (
-          existing.status === 'queued' ||
-          existing.status === 'transcoding' ||
-          existing.status === 'downloading'
-        ) {
+        if (isActiveDownloadStatus(existing.status)) {
           return existing;
         }
       }
@@ -563,7 +564,7 @@ export class DownloadManager extends EventEmitter {
       entry.etaSeconds = undefined;
       entry.updatedAt = Date.now();
       this.abortController?.abort();
-    } else if (entry.status === 'queued' || entry.status === 'transcoding' || entry.status === 'downloading') {
+    } else if (isActiveDownloadStatus(entry.status)) {
       entry.status = 'paused';
       entry.speedBytesPerSec = 0;
       entry.etaSeconds = undefined;
@@ -868,28 +869,57 @@ export class DownloadManager extends EventEmitter {
     this.abortController = controller;
 
     try {
-      let downloadUrl: string;
-      const headers: Record<string, string> = {
+      const authHeaders: Record<string, string> = {
         Authorization: this.jellyfin.buildAuthHeader(true),
       };
 
       if (entry.quality === 'original') {
-        downloadUrl = this.jellyfin.getDownloadUrl(entry.itemId);
+        entry.downloadSource = 'jellyfin';
+        await this.downloadWithRangeResume(
+          entry,
+          this.jellyfin.getDownloadUrl(entry.itemId),
+          authHeaders,
+          controller.signal,
+        );
       } else {
         const job = await this.ensureTranscodeReady(entry, controller.signal);
-        if (!job) return; // paused or cancelled during transcode
+        if (!job) return; // paused or cancelled during encode/upload
+        if (controller.signal.aborted || this.isPausedOrCancelled(entry)) {
+          return;
+        }
         const transcoderUrl = this.storage.getSettings().transcoderUrl;
-        downloadUrl = `${transcoderUrl}/api/transcode/${encodeURIComponent(job.id)}/file`;
-        if (job.sizeBytes > 0) {
-          entry.totalBytes = job.sizeBytes;
+        const serverUrl = `${transcoderUrl}/api/transcode/${encodeURIComponent(job.id)}/file`;
+
+        // Prefer Google Drive unless this entry already fell back to the server.
+        const driveUrl =
+          job.driveDownloadUrl && isTrustedDriveDownloadUrl(job.driveDownloadUrl)
+            ? job.driveDownloadUrl
+            : undefined;
+        if (driveUrl && entry.downloadSource !== 'server') {
+          entry.downloadSource = 'drive';
+          entry.driveFallbackReason = undefined;
+          try {
+            // Never send the Jellyfin token to Google.
+            await this.downloadWithRangeResume(entry, driveUrl, {}, controller.signal, {
+              drive: true,
+              expectedBytes: job.sizeBytes,
+            });
+          } catch (err) {
+            if (controller.signal.aborted || this.isPausedOrCancelled(entry)) throw err;
+            const reason = err instanceof Error ? err.message : String(err);
+            console.warn(`[downloads] Google Drive download failed, falling back to server: ${reason}`);
+            entry.downloadSource = 'server';
+            entry.driveFallbackReason = reason.slice(0, 140);
+            entry.speedBytesPerSec = 0;
+            entry.etaSeconds = undefined;
+            this.persistAndEmit(true);
+            await this.downloadWithRangeResume(entry, serverUrl, authHeaders, controller.signal);
+          }
+        } else {
+          entry.downloadSource = 'server';
+          await this.downloadWithRangeResume(entry, serverUrl, authHeaders, controller.signal);
         }
       }
-
-      if (controller.signal.aborted || this.isPausedOrCancelled(entry)) {
-        return;
-      }
-
-      await this.downloadWithRangeResume(entry, downloadUrl, headers, controller.signal);
 
       if (controller.signal.aborted || this.isPausedOrCancelled(entry)) {
         return;
@@ -955,13 +985,13 @@ export class DownloadManager extends EventEmitter {
   private async ensureTranscodeReady(
     entry: DownloadEntry,
     signal: AbortSignal,
-  ): Promise<TranscodeJobResponse | null> {
+  ): Promise<TranscodeJobSnapshot | null> {
     const transcoderUrl = this.storage.getSettings().transcoderUrl;
     if (!transcoderUrl) {
       throw new Error('Transcoder service URL is not configured in Settings');
     }
 
-    entry.status = 'transcoding';
+    entry.status = 'encoding';
     entry.updatedAt = Date.now();
     this.persistAndEmit(true);
 
@@ -982,14 +1012,15 @@ export class DownloadManager extends EventEmitter {
         const text = await createRes.text().catch(() => '');
         throw new Error(`Transcoder error (${createRes.status}): ${text.slice(0, 160)}`);
       }
-      const created = (await createRes.json()) as TranscodeJobResponse;
+      const created = (await createRes.json()) as TranscodeJobSnapshot;
       jobId = created.id;
-      entry.transcodeJobId = jobId;
-      entry.transcodeProgress = created.progress;
-      entry.transcodeSpeed = created.speed;
-      entry.transcodeEtaSeconds = created.etaSeconds;
+      const outcome = applyTranscodeJobSnapshot(entry, created);
       this.persistAndEmit(true);
-      if (created.status === 'ready') return created;
+      if (outcome === 'ready') return created;
+      if (outcome === 'failed') {
+        entry.transcodeJobId = undefined;
+        throw new Error(created.error || `Server transcode ${created.status}`);
+      }
     }
 
     while (!signal.aborted) {
@@ -1005,19 +1036,16 @@ export class DownloadManager extends EventEmitter {
       if (!statusRes.ok) {
         throw new Error(`Transcode status check failed (HTTP ${statusRes.status})`);
       }
-      const job = (await statusRes.json()) as TranscodeJobResponse;
-      entry.transcodeProgress = job.progress;
-      entry.transcodeSpeed = job.speed;
-      entry.transcodeEtaSeconds = job.etaSeconds;
-      entry.updatedAt = Date.now();
-      this.persistAndEmit(false);
+      const job = (await statusRes.json()) as TranscodeJobSnapshot;
+      const prevStatus = entry.status;
+      const outcome = applyTranscodeJobSnapshot(entry, job);
+      // Emit phase changes immediately so the UI never shows a stale stage.
+      this.persistAndEmit(outcome !== 'pending' || prevStatus !== entry.status);
 
-      if (job.status === 'ready') {
-        entry.transcodeProgress = 1;
-        this.persistAndEmit(true);
+      if (outcome === 'ready') {
         return job;
       }
-      if (job.status === 'error' || job.status === 'cancelled') {
+      if (outcome === 'failed') {
         entry.transcodeJobId = undefined;
         throw new Error(job.error || `Server transcode ${job.status}`);
       }
@@ -1042,6 +1070,7 @@ export class DownloadManager extends EventEmitter {
     url: string,
     baseHeaders: Record<string, string>,
     signal: AbortSignal,
+    opts: { drive?: boolean; expectedBytes?: number } = {},
   ): Promise<void> {
     fs.mkdirSync(path.dirname(entry.filePath), { recursive: true });
 
@@ -1059,7 +1088,10 @@ export class DownloadManager extends EventEmitter {
       headers.Range = `bytes=${existingBytes}-`;
     }
 
-    const res = await fetch(url, { headers, signal });
+    let res = await fetch(url, { headers, signal, redirect: 'follow' });
+    if (opts.drive) {
+      res = await this.resolveDriveResponse(res, headers, signal);
+    }
     const strategy = resolveResumeStrategy({
       existingBytes,
       statusCode: res.status,
@@ -1068,7 +1100,21 @@ export class DownloadManager extends EventEmitter {
     });
 
     if (strategy.mode === 'error') {
-      throw new Error(strategy.error || `Download failed (HTTP ${res.status})`);
+      const message = strategy.error || `Download failed (HTTP ${res.status})`;
+      throw opts.drive ? new DriveDownloadError(`HTTP ${res.status}: ${message}`) : new Error(message);
+    }
+
+    if (
+      opts.drive &&
+      opts.expectedBytes &&
+      opts.expectedBytes > 0 &&
+      strategy.totalBytes > 0 &&
+      strategy.totalBytes !== opts.expectedBytes
+    ) {
+      void res.body?.cancel().catch(() => {});
+      throw new DriveDownloadError(
+        `size mismatch (${strategy.totalBytes} vs ${opts.expectedBytes} bytes)`,
+      );
     }
 
     if (strategy.mode === 'already-complete') {
@@ -1142,6 +1188,39 @@ export class DownloadManager extends EventEmitter {
       entry.totalBytes = finalStat.size;
     }
     fs.renameSync(entry.partPath, entry.filePath);
+  }
+
+  /**
+   * Google Drive returns an HTML page instead of the file for large files ("can't scan for
+   * viruses") or when the download quota is exceeded. Follow the confirmation form, and treat
+   * anything else that isn't binary as a Drive failure so the caller falls back to the server.
+   */
+  private async resolveDriveResponse(
+    res: Response,
+    headers: Record<string, string>,
+    signal: AbortSignal,
+  ): Promise<Response> {
+    let current = res;
+    for (let hop = 0; ; hop++) {
+      const contentType = (current.headers.get('content-type') || '').toLowerCase();
+      if (!contentType.includes('text/html')) {
+        if (current.status >= 400) {
+          void current.body?.cancel().catch(() => {});
+          throw new DriveDownloadError(`HTTP ${current.status}`);
+        }
+        return current;
+      }
+
+      const html = await current.text();
+      const confirmUrl = hop < MAX_DRIVE_CONFIRM_HOPS ? parseDriveConfirmPage(html, current.url) : null;
+      if (!confirmUrl) {
+        const quota = /quota|too many users/i.test(html);
+        throw new DriveDownloadError(
+          quota ? 'download quota exceeded' : `unexpected HTML page (HTTP ${current.status})`,
+        );
+      }
+      current = await fetch(confirmUrl, { headers, signal, redirect: 'follow' });
+    }
   }
 
   private async fetchExternalSubtitles(

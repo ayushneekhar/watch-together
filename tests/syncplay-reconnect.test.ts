@@ -102,7 +102,7 @@ describe('Enriched in-app SyncPlay room banner & local copy status', () => {
       }),
       makeDownloadEntry({
         itemId: 'tc-42',
-        status: 'transcoding',
+        status: 'encoding',
         transcodeProgress: 0.42,
       }),
       makeDownloadEntry({ itemId: 'q-1', status: 'queued' }),
@@ -121,7 +121,7 @@ describe('Enriched in-app SyncPlay room banner & local copy status', () => {
     });
     expect(getRoomLocalCopyBadge('tc-42', downloads)).toEqual({
       kind: 'transcoding',
-      label: 'Preparing 42%',
+      label: 'Encoding 42%',
       percent: 42,
     });
     expect(getRoomLocalCopyBadge('q-1', downloads)?.label).toBe('Download queued');

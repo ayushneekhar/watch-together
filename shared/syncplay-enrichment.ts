@@ -137,7 +137,10 @@ export function getRoomLocalCopyBadge(
   const active = downloads.find(
     (d) =>
       d.itemId === itemId &&
-      (d.status === 'downloading' || d.status === 'transcoding' || d.status === 'queued'),
+      (d.status === 'downloading' ||
+        d.status === 'encoding' ||
+        d.status === 'uploading' ||
+        d.status === 'queued'),
   );
   if (!active) return null;
 
@@ -153,11 +156,20 @@ export function getRoomLocalCopyBadge(
     };
   }
 
-  if (active.status === 'transcoding') {
+  if (active.status === 'encoding') {
     const pct = Math.min(99, Math.round((active.transcodeProgress || 0) * 100));
     return {
       kind: 'transcoding',
-      label: `Preparing ${pct}%`,
+      label: `Encoding ${pct}%`,
+      percent: pct,
+    };
+  }
+
+  if (active.status === 'uploading') {
+    const pct = Math.min(99, Math.round((active.uploadProgress || 0) * 100));
+    return {
+      kind: 'transcoding',
+      label: `Uploading to Drive ${pct}%`,
       percent: pct,
     };
   }

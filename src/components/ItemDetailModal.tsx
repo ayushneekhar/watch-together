@@ -10,6 +10,11 @@ import {
   X,
 } from 'lucide-react';
 import { estimateQualitySizeBytes, formatBytes, formatDuration } from '../../shared/format';
+import {
+  getCompactProgressLabel,
+  getDownloadProgressView,
+  isActiveDownloadStatus,
+} from '../../shared/download-phases';
 import { ticksToSeconds } from '../../shared/syncplay-engine';
 import type { DownloadEntry, MediaItem, QualityProfile } from '../../shared/types';
 
@@ -270,16 +275,10 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                       Play Local ({formatBytes(currentDownload.totalBytes)})
                     </button>
                   ) : currentDownload &&
-                    (currentDownload.status === 'downloading' ||
-                      currentDownload.status === 'transcoding' ||
-                      currentDownload.status === 'queued') ? (
+                    isActiveDownloadStatus(currentDownload.status) ? (
                     <div className="flex items-center gap-2 rounded-lg border border-[#2A2A2A] bg-black px-3.5 py-2 text-xs text-[#CCCCCC]">
                       <Loader2 className="h-3.5 w-3.5 animate-spin text-[#3DDC97]" />
-                      {currentDownload.status === 'transcoding'
-                        ? `Preparing ${currentDownload.quality} (${Math.round((currentDownload.transcodeProgress || 0) * 100)}%)`
-                        : currentDownload.totalBytes > 0
-                          ? `Downloading ${Math.round((currentDownload.downloadedBytes / currentDownload.totalBytes) * 100)}%`
-                          : 'Queued…'}
+                      {getDownloadProgressView(currentDownload).label}
                     </div>
                   ) : (
                     <>
@@ -372,10 +371,7 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                     const epDl = getDownloadForItem(ep.id);
                     const epDone = epDl?.status === 'completed';
                     const epBusy =
-                      epDl &&
-                      (epDl.status === 'queued' ||
-                        epDl.status === 'transcoding' ||
-                        epDl.status === 'downloading');
+                      epDl && isActiveDownloadStatus(epDl.status);
 
                     return (
                       <div
@@ -427,11 +423,7 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                           ) : epBusy ? (
                             <span className="flex items-center gap-1.5 rounded-lg border border-[#242424] px-3 py-1.5 text-xs text-[#9A9A9A]">
                               <Loader2 className="h-3.5 w-3.5 animate-spin text-[#3DDC97]" />
-                              {epDl.status === 'transcoding'
-                                ? `${Math.round((epDl.transcodeProgress || 0) * 100)}%`
-                                : epDl.totalBytes > 0
-                                  ? `${Math.round((epDl.downloadedBytes / epDl.totalBytes) * 100)}%`
-                                  : 'Queued'}
+                              {getCompactProgressLabel(epDl)}
                             </span>
                           ) : (
                             <>

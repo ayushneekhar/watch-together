@@ -93,14 +93,21 @@ export interface HomeData {
   shows: MediaItem[];
 }
 
+/**
+ * Re-encoded downloads move through: queued → encoding → uploading (Drive) → downloading → completed.
+ * Original-quality downloads skip straight from queued to downloading.
+ */
 export type DownloadStatus =
   | 'queued'
-  | 'transcoding'
+  | 'encoding'
+  | 'uploading'
   | 'downloading'
   | 'paused'
   | 'completed'
   | 'error'
   | 'cancelled';
+
+export type DownloadSource = 'drive' | 'server' | 'jellyfin';
 
 export interface DownloadedSubtitle {
   language: string;
@@ -132,6 +139,17 @@ export interface DownloadEntry {
   transcodeProgress?: number;
   transcodeSpeed?: string;
   transcodeEtaSeconds?: number;
+  /** Server job is waiting behind another encode. */
+  transcodeQueued?: boolean;
+  /** Server uploads finished encodes to Google Drive (adds the Upload step). */
+  transcodeDriveEnabled?: boolean;
+  uploadProgress?: number; // 0..1
+  uploadSpeedBytesPerSec?: number;
+  uploadEtaSeconds?: number;
+  /** Where the file bytes come from during `downloading`. */
+  downloadSource?: DownloadSource;
+  /** Why we switched from Google Drive to the server (shown in the UI). */
+  driveFallbackReason?: string;
   downloadedBytes: number;
   totalBytes: number;
   speedBytesPerSec: number;
@@ -321,6 +339,7 @@ export interface UpdateState {
 export interface TranscoderHealth {
   ok: boolean;
   nvenc: boolean;
+  driveEnabled?: boolean;
   cacheBytes: number;
   maxCacheBytes: number;
   activeJobs: number;

@@ -6,6 +6,7 @@ import { parseClientRangeHeader } from '../../shared/download-utils';
 import { isLoopbackAddress } from '../../shared/voice';
 import { JellyfinAuthValidator } from './auth';
 import { TranscodeLruCache, type TranscodeProfile } from './cache';
+import { DriveUploader } from './drive';
 import { TranscoderManager } from './transcoder';
 import { VoiceSignalingServer } from './voice';
 
@@ -21,6 +22,9 @@ const CACHE_DIR =
 const MAX_CACHE_BYTES = Number(
   process.env.MAX_CACHE_BYTES || 20 * 1024 * 1024 * 1024, // 20 GiB
 );
+const RCLONE_PATH = process.env.RCLONE_PATH || 'rclone';
+// e.g. `gdrive-lisa:WatchTogether/Transcodes`; unset = direct server downloads only
+const DRIVE_REMOTE = (process.env.DRIVE_REMOTE || '').trim();
 
 function sendJson(
   res: http.ServerResponse,
@@ -74,6 +78,8 @@ export function createTranscoderServer(opts?: {
   ffprobePath?: string;
   cacheDir?: string;
   maxCacheBytes?: number;
+  rclonePath?: string;
+  driveRemote?: string;
 }) {
   const auth = new JellyfinAuthValidator(opts?.jellyfinUrl || JELLYFIN_URL);
   const cache = new TranscodeLruCache(
@@ -84,6 +90,10 @@ export function createTranscoderServer(opts?: {
     ffmpegPath: opts?.ffmpegPath || FFMPEG_PATH,
     ffprobePath: opts?.ffprobePath || FFPROBE_PATH,
     cache,
+    drive: new DriveUploader({
+      rclonePath: opts?.rclonePath || RCLONE_PATH,
+      remote: opts?.driveRemote ?? DRIVE_REMOTE,
+    }),
   });
   const voice = new VoiceSignalingServer({ auth });
 
@@ -97,6 +107,7 @@ export function createTranscoderServer(opts?: {
         sendJson(res, 200, {
           ok: true,
           nvenc: transcoder.nvencSupported,
+          driveEnabled: transcoder.driveEnabled,
           cacheBytes: cache.totalBytes(),
           maxCacheBytes: cache.maxBytes,
           activeJobs: transcoder.getActiveCount(),
@@ -270,7 +281,7 @@ if (require.main === module) {
   void transcoder.detectNvenc().then((nvenc) => {
     server.listen(PORT, HOST, () => {
       console.log(
-        `[watch-together-transcoder] listening on http://${HOST}:${PORT} (nvenc=${nvenc}, jellyfin=${JELLYFIN_URL}, cacheDir=${CACHE_DIR})`,
+        `[watch-together-transcoder] listening on http://${HOST}:${PORT} (nvenc=${nvenc}, drive=${DRIVE_REMOTE || 'disabled'}, jellyfin=${JELLYFIN_URL}, cacheDir=${CACHE_DIR})`,
       );
     });
   });

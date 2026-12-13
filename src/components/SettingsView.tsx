@@ -291,7 +291,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               label="NVENC Transcoder"
               detail={
                 health.transcoder.ok
-                  ? `${settings.transcoderUrl} · ${health.transcoder.nvenc ? 'NVENC' : 'CPU'} · Cache ${formatBytes(health.transcoder.cacheBytes)} / ${formatBytes(health.transcoder.maxCacheBytes)}`
+                  ? `${settings.transcoderUrl} · ${health.transcoder.nvenc ? 'NVENC' : 'CPU'} · ${health.transcoder.driveEnabled ? 'Google Drive downloads on' : 'Direct downloads only'} · Cache ${formatBytes(health.transcoder.cacheBytes)} / ${formatBytes(health.transcoder.maxCacheBytes)}`
                   : health.transcoder.error || settings.transcoderUrl
               }
               ok={health.transcoder.ok}

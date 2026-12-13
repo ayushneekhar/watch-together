@@ -5,20 +5,39 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { sanitizeFilename } from '../../shared/download-utils';
 import type { ResolvedMediaItem } from './auth';
-import { TranscodeLruCache, type TranscodeProfile } from './cache';
+import { TranscodeLruCache, type CacheEntry, type TranscodeProfile } from './cache';
+import { buildDriveObjectName } from '../../shared/drive';
+import type { DriveUploader, DriveUploadHandle } from './drive';
 
 const execFileAsync = promisify(execFile);
 
-export type TranscodeJobStatus = 'queued' | 'transcoding' | 'ready' | 'error' | 'cancelled';
+/**
+ * Job lifecycle: queued → encoding → (uploading, when Drive is enabled) → ready.
+ * Drive upload failures never fail the job; it becomes `ready` with the local
+ * `/api/transcode/:jobId/file` fallback and `driveError` set.
+ */
+export type TranscodeJobStatus = 'queued' | 'encoding' | 'uploading' | 'ready' | 'error' | 'cancelled';
+
+/** Don't retry a failed Drive upload of the same cached encode more often than this. */
+const DRIVE_RETRY_COOLDOWN_MS = 30 * 60 * 1000;
 
 export interface TranscodeJobInfo {
   id: string;
   itemId: string;
   profile: TranscodeProfile;
   status: TranscodeJobStatus;
-  progress: number; // 0..1
+  progress: number; // encode progress 0..1
   speed?: string;
   etaSeconds?: number;
+  /** Whether this server uploads finished encodes to Google Drive. */
+  driveEnabled: boolean;
+  uploadProgress?: number; // Drive upload progress 0..1
+  uploadSpeedBytesPerSec?: number;
+  uploadEtaSeconds?: number;
+  driveFileId?: string;
+  driveShareUrl?: string;
+  driveDownloadUrl?: string;
+  driveError?: string;
   sizeBytes: number;
   durationSeconds: number;
   fileName: string;
@@ -34,6 +53,7 @@ interface InternalJob extends TranscodeJobInfo {
   outputPath: string;
   tempPath: string;
   proc?: ChildProcess;
+  upload?: DriveUploadHandle;
   cancelled?: boolean;
 }
 
@@ -85,6 +105,7 @@ export interface TranscoderOptions {
   ffprobePath: string;
   cache: TranscodeLruCache;
   maxConcurrent?: number;
+  drive?: DriveUploader;
 }
 
 export class TranscoderManager {
@@ -96,6 +117,8 @@ export class TranscoderManager {
   private keyToJobId = new Map<string, string>();
   private queue: string[] = [];
   private activeCount = 0;
+  private drive?: DriveUploader;
+  private driveFailedAt = new Map<string, number>();
   public nvencSupported = false;
 
   constructor(opts: TranscoderOptions) {
@@ -103,6 +126,31 @@ export class TranscoderManager {
     this.ffprobePath = opts.ffprobePath;
     this.cache = opts.cache;
     this.maxConcurrent = opts.maxConcurrent ?? 1;
+    this.drive = opts.drive?.enabled ? opts.drive : undefined;
+  }
+
+  get driveEnabled(): boolean {
+    return Boolean(this.drive);
+  }
+
+  private fromCache(entry: CacheEntry): TranscodeJobInfo {
+    return {
+      id: entry.jobId,
+      itemId: entry.itemId,
+      profile: entry.profile,
+      status: 'ready',
+      progress: 1,
+      driveEnabled: this.driveEnabled,
+      uploadProgress: entry.driveDownloadUrl ? 1 : undefined,
+      sizeBytes: entry.sizeBytes,
+      durationSeconds: entry.durationSeconds,
+      fileName: entry.fileName,
+      driveFileId: entry.driveFileId,
+      driveShareUrl: entry.driveShareUrl,
+      driveDownloadUrl: entry.driveDownloadUrl,
+      createdAt: entry.createdAt,
+      updatedAt: entry.lastAccessedAt,
+    };
   }
 
   async detectNvenc(): Promise<boolean> {
@@ -131,18 +179,7 @@ export class TranscoderManager {
     }
     for (const entry of this.cache.list()) {
       if (seen.has(entry.jobId)) continue;
-      list.push({
-        id: entry.jobId,
-        itemId: entry.itemId,
-        profile: entry.profile,
-        status: 'ready',
-        progress: 1,
-        sizeBytes: entry.sizeBytes,
-        durationSeconds: entry.durationSeconds,
-        fileName: entry.fileName,
-        createdAt: entry.createdAt,
-        updatedAt: entry.lastAccessedAt,
-      });
+      list.push(this.fromCache(entry));
     }
     return list.sort((a, b) => b.updatedAt - a.updatedAt);
   }
@@ -152,20 +189,7 @@ export class TranscoderManager {
     if (job) return this.toPublic(job);
 
     const cached = this.cache.getByJobId(jobId);
-    if (cached) {
-      return {
-        id: cached.jobId,
-        itemId: cached.itemId,
-        profile: cached.profile,
-        status: 'ready',
-        progress: 1,
-        sizeBytes: cached.sizeBytes,
-        durationSeconds: cached.durationSeconds,
-        fileName: cached.fileName,
-        createdAt: cached.createdAt,
-        updatedAt: cached.lastAccessedAt,
-      };
-    }
+    if (cached) return this.fromCache(cached);
     return null;
   }
 
@@ -193,30 +217,30 @@ export class TranscoderManager {
   startOrGetJob(item: ResolvedMediaItem, profile: TranscodeProfile): TranscodeJobInfo {
     const key = `${item.id}:${profile}`;
 
-    // 1. Check LRU cache
-    const cached = this.cache.getByKey(key);
-    if (cached) {
-      return {
-        id: cached.jobId,
-        itemId: cached.itemId,
-        profile: cached.profile,
-        status: 'ready',
-        progress: 1,
-        sizeBytes: cached.sizeBytes,
-        durationSeconds: cached.durationSeconds,
-        fileName: cached.fileName,
-        createdAt: cached.createdAt,
-        updatedAt: cached.lastAccessedAt,
-      };
-    }
-
-    // 2. Check existing active/queued job
+    // 1. Existing in-flight job (queued / encoding / uploading)
     const existingId = this.keyToJobId.get(key);
     if (existingId) {
       const existing = this.jobs.get(existingId);
-      if (existing && (existing.status === 'queued' || existing.status === 'transcoding' || existing.status === 'ready')) {
+      if (
+        existing &&
+        (existing.status === 'queued' || existing.status === 'encoding' || existing.status === 'uploading')
+      ) {
         return this.toPublic(existing);
       }
+      // Finished/failed jobs: the LRU cache below is the source of truth
+      if (existing) {
+        this.jobs.delete(existingId);
+        this.keyToJobId.delete(key);
+      }
+    }
+
+    // 2. LRU cache hit: skip encoding (and uploading too when the Drive copy already exists)
+    const cached = this.cache.getByKey(key);
+    if (cached) {
+      if (this.drive && !cached.driveDownloadUrl && !this.inDriveCooldown(key)) {
+        return this.startUploadOnlyJob(cached);
+      }
+      return this.fromCache(cached);
     }
 
     if (!fs.existsSync(item.path)) {
@@ -236,6 +260,7 @@ export class TranscoderManager {
       profile,
       status: 'queued',
       progress: 0,
+      driveEnabled: this.driveEnabled,
       sizeBytes: 0,
       durationSeconds: item.durationSeconds,
       fileName: baseName,
@@ -261,6 +286,7 @@ export class TranscoderManager {
       if (job.proc && !job.proc.killed) {
         job.proc.kill('SIGTERM');
       }
+      job.upload?.cancel();
       job.status = 'cancelled';
       job.updatedAt = Date.now();
       this.queue = this.queue.filter((id) => id !== jobId);
@@ -271,10 +297,115 @@ export class TranscoderManager {
       }
       this.jobs.delete(jobId);
       this.keyToJobId.delete(job.key);
-      this.cache.deleteByJobId(jobId);
+      const removed = this.cache.removeByJobId(jobId);
+      this.deleteDriveCopies(removed ? [removed] : []);
       return true;
     }
-    return this.cache.deleteByJobId(jobId);
+    const removed = this.cache.removeByJobId(jobId);
+    if (!removed) return false;
+    this.deleteDriveCopies([removed]);
+    return true;
+  }
+
+  private deleteDriveCopies(entries: CacheEntry[]): void {
+    if (!this.drive) return;
+    for (const entry of entries) {
+      if (entry.driveRemotePath) void this.drive.deleteRemote(entry.driveRemotePath);
+    }
+  }
+
+  private inDriveCooldown(key: string): boolean {
+    const failedAt = this.driveFailedAt.get(key);
+    return failedAt !== undefined && Date.now() - failedAt < DRIVE_RETRY_COOLDOWN_MS;
+  }
+
+  private startUploadOnlyJob(cached: CacheEntry): TranscodeJobInfo {
+    const now = Date.now();
+    const job: InternalJob = {
+      id: cached.jobId,
+      key: cached.key,
+      itemId: cached.itemId,
+      profile: cached.profile,
+      status: 'uploading',
+      progress: 1,
+      driveEnabled: true,
+      uploadProgress: 0,
+      sizeBytes: cached.sizeBytes,
+      durationSeconds: cached.durationSeconds,
+      fileName: cached.fileName,
+      sourcePath: '',
+      outputPath: cached.filePath,
+      tempPath: `${cached.filePath}.tmp`,
+      createdAt: cached.createdAt,
+      updatedAt: now,
+    };
+    this.jobs.set(job.id, job);
+    this.keyToJobId.set(job.key, job.id);
+    void this.runUpload(job);
+    return this.toPublic(job);
+  }
+
+  /**
+   * Stage 2: upload the finished encode to Google Drive. Runs outside the encoder slot so the
+   * GPU can start the next queued encode. Never fails the job: on error it falls back to the
+   * local file endpoint.
+   */
+  private async runUpload(job: InternalJob): Promise<void> {
+    const drive = this.drive;
+    if (!drive) return;
+    job.status = 'uploading';
+    job.uploadProgress = 0;
+    job.updatedAt = Date.now();
+
+    const objectName = buildDriveObjectName({
+      itemId: job.itemId,
+      title: job.fileName.replace(/\.[^.]+$/, '').replace(/\s*\[(1080p|720p)\]$/, ''),
+      profile: job.profile,
+      extension: path.extname(job.outputPath).slice(1) || 'mkv',
+    });
+
+    const startedAt = Date.now();
+    try {
+      const handle = drive.upload(job.outputPath, objectName, (p) => {
+        job.uploadProgress = Math.min(0.999, p.progress);
+        job.uploadSpeedBytesPerSec = p.speedBytesPerSec;
+        job.uploadEtaSeconds = p.etaSeconds;
+        job.updatedAt = Date.now();
+      });
+      job.upload = handle;
+      const result = await handle.promise;
+      if (job.cancelled) return;
+
+      this.cache.setDriveInfo(job.key, {
+        driveRemotePath: result.remotePath,
+        driveFileId: result.fileId,
+        driveShareUrl: result.shareUrl,
+        driveDownloadUrl: result.downloadUrl,
+      });
+      this.driveFailedAt.delete(job.key);
+      job.driveFileId = result.fileId;
+      job.driveShareUrl = result.shareUrl;
+      job.driveDownloadUrl = result.downloadUrl;
+      job.uploadProgress = 1;
+      job.uploadEtaSeconds = 0;
+      console.log(
+        `[watch-together-transcoder] Drive upload done for ${job.id} (${objectName}) in ${Math.round((Date.now() - startedAt) / 1000)}s`,
+      );
+    } catch (err) {
+      if (job.cancelled) return;
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(
+        `[watch-together-transcoder] Drive upload failed for ${job.id} (${objectName}); serving from server instead: ${message}`,
+      );
+      this.driveFailedAt.set(job.key, Date.now());
+      job.driveError = message;
+    } finally {
+      job.upload = undefined;
+    }
+
+    job.status = 'ready';
+    job.uploadSpeedBytesPerSec = undefined;
+    job.updatedAt = Date.now();
   }
 
   private buildFileName(item: ResolvedMediaItem, profile: TranscodeProfile): string {
@@ -427,7 +558,7 @@ export class TranscoderManager {
   }
 
   private async runJob(job: InternalJob): Promise<void> {
-    job.status = 'transcoding';
+    job.status = 'encoding';
     job.updatedAt = Date.now();
 
     const probe = await this.probeFile(job.sourcePath);
@@ -473,16 +604,15 @@ export class TranscoderManager {
         job.sizeBytes = st.size;
         job.progress = 1;
         job.etaSeconds = 0;
-        job.status = 'ready';
         job.updatedAt = Date.now();
 
         const protectedKeys = new Set<string>();
         for (const j of this.jobs.values()) {
-          if (j.status === 'queued' || j.status === 'transcoding') {
+          if (j.status === 'queued' || j.status === 'encoding' || j.status === 'uploading') {
             protectedKeys.add(j.key);
           }
         }
-        this.cache.put(
+        const evicted = this.cache.put(
           {
             key: job.key,
             jobId: job.id,
@@ -497,6 +627,16 @@ export class TranscoderManager {
           },
           protectedKeys,
         );
+        this.deleteDriveCopies(evicted);
+
+        if (this.drive) {
+          // Stage 2 runs outside the encoder slot (see runUpload)
+          job.status = 'uploading';
+          job.uploadProgress = 0;
+          void this.runUpload(job);
+        } else {
+          job.status = 'ready';
+        }
         return;
       }
 
@@ -605,6 +745,14 @@ export class TranscoderManager {
       progress: job.progress,
       speed: job.speed,
       etaSeconds: job.etaSeconds,
+      driveEnabled: this.driveEnabled,
+      uploadProgress: job.uploadProgress,
+      uploadSpeedBytesPerSec: job.uploadSpeedBytesPerSec,
+      uploadEtaSeconds: job.uploadEtaSeconds,
+      driveFileId: job.driveFileId,
+      driveShareUrl: job.driveShareUrl,
+      driveDownloadUrl: job.driveDownloadUrl,
+      driveError: job.driveError,
       sizeBytes: job.sizeBytes,
       durationSeconds: job.durationSeconds,
       fileName: job.fileName,

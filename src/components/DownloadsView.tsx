@@ -1,9 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
+  ChevronRight,
   FolderOpen,
   FolderSearch,
   HardDrive,
+  Info,
   Loader2,
   Pause,
   Play,
@@ -14,7 +16,8 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { estimateQualitySizeBytes, formatBytes, formatDuration } from '../../shared/format';
+import { estimateQualitySizeBytes, formatBytes } from '../../shared/format';
+import { getDownloadProgressView, type DownloadStep } from '../../shared/download-phases';
 import { computeWatchedCleanupSummary, isEntryWatched } from '../../shared/smart-downloads';
 import type {
   DiskUsageSummary,
@@ -33,6 +36,46 @@ interface DownloadsViewProps {
   onWatchTogether: (itemId: string) => Promise<void>;
   onToast?: (msg: string) => void;
 }
+
+/** Compact `1 Encode → 2 Upload → 3 Download` indicator for re-encoded downloads. */
+const DownloadSteps: React.FC<{ steps: DownloadStep[] }> = ({ steps }) => (
+  <ol className="mt-3 flex flex-wrap items-center gap-1.5 text-[11px]" aria-label="Download steps">
+    {steps.map((step, idx) => {
+      const circle =
+        step.state === 'done'
+          ? 'border-[#3DDC97] bg-[#3DDC97] text-black'
+          : step.state === 'active'
+            ? 'border-[#3DDC97] text-[#3DDC97]'
+            : 'border-[#333333] text-[#666666]';
+      const text =
+        step.state === 'active'
+          ? 'font-medium text-[#F5F5F5]'
+          : step.state === 'done'
+            ? 'text-[#BBBBBB]'
+            : step.state === 'skipped'
+              ? 'text-[#777777]'
+              : 'text-[#666666]';
+      return (
+        <li
+          key={step.key}
+          className="flex items-center gap-1.5"
+          aria-current={step.state === 'active' ? 'step' : undefined}
+        >
+          {idx > 0 && <ChevronRight className="h-3 w-3 text-[#444444]" aria-hidden />}
+          <span
+            className={`flex h-4 w-4 items-center justify-center rounded-full border text-[9px] font-semibold tabular-nums ${circle}`}
+          >
+            {step.state === 'done' ? <Check className="h-2.5 w-2.5" /> : idx + 1}
+          </span>
+          <span className={text}>
+            {step.label}
+            {step.state === 'skipped' ? ' (skipped)' : ''}
+          </span>
+        </li>
+      );
+    })}
+  </ol>
+);
 
 export const DownloadsView: React.FC<DownloadsViewProps> = ({
   downloads,
@@ -170,12 +213,17 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
         <section className="space-y-2.5">
           <h2 className="text-sm font-semibold text-[#F5F5F5]">Active Queue</h2>
           {active.map((entry) => {
-            const isTranscoding = entry.status === 'transcoding';
-            const pct = isTranscoding
-              ? Math.round((entry.transcodeProgress || 0) * 100)
-              : entry.totalBytes > 0
-                ? Math.min(100, Math.round((entry.downloadedBytes / entry.totalBytes) * 100))
-                : 0;
+            const view = getDownloadProgressView(entry);
+            const pct = view.percent;
+            const sizeEstimate =
+              entry.status === 'encoding' && !entry.transcodeQueued
+                ? entry.totalBytes > 0
+                  ? entry.totalBytes
+                  : estimateQualitySizeBytes(entry.quality, entry.runtimeTicks)
+                : null;
+            const detail = [view.detail, sizeEstimate ? `~${formatBytes(sizeEstimate)}` : null]
+              .filter(Boolean)
+              .join(' · ');
 
             return (
               <div
@@ -228,41 +276,42 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
                   </div>
                 </div>
 
-                {/* Progress bar */}
+                {view.steps && <DownloadSteps steps={view.steps} />}
+
+                {/* Progress for the current phase */}
                 <div className="mt-3">
-                  <div className="mb-1.5 flex items-center justify-between text-[11px] tabular-nums text-[#9A9A9A]">
-                    <span>
-                      {entry.status === 'queued' && 'Queued'}
-                      {entry.status === 'transcoding' &&
-                        (() => {
-                          const est =
-                            entry.totalBytes > 0
-                              ? entry.totalBytes
-                              : estimateQualitySizeBytes(entry.quality, entry.runtimeTicks);
-                          return `Encoding on server (${pct}%${entry.transcodeSpeed ? ` · ${entry.transcodeSpeed}` : ''}${est ? ` · ~${formatBytes(est)}` : ''})`;
-                        })()}
-                      {entry.status === 'downloading' &&
-                        `${formatBytes(entry.downloadedBytes)} / ${entry.totalBytes > 0 ? formatBytes(entry.totalBytes) : '…'} (${pct}%)`}
-                      {entry.status === 'paused' &&
-                        `Paused · ${formatBytes(entry.downloadedBytes)}${entry.totalBytes > 0 ? ` / ${formatBytes(entry.totalBytes)}` : ''} saved`}
-                      {entry.status === 'error' && (entry.error || 'Error')}
+                  <div className="mb-1.5 flex items-center justify-between gap-3 text-[11px] tabular-nums">
+                    <span
+                      className={
+                        view.tone === 'error'
+                          ? 'text-[#F28B82]'
+                          : view.tone === 'paused'
+                            ? 'text-[#9A9A9A]'
+                            : 'font-medium text-[#E5E5E5]'
+                      }
+                    >
+                      {view.label}
                     </span>
-                    <span>
-                      {entry.status === 'downloading' && entry.speedBytesPerSec > 0
-                        ? `${formatBytes(entry.speedBytesPerSec)}/s · ETA ${formatDuration(entry.etaSeconds)}`
-                        : entry.status === 'transcoding' && entry.transcodeEtaSeconds !== undefined
-                          ? `ETA ${formatDuration(entry.transcodeEtaSeconds)}`
-                          : ''}
-                    </span>
+                    {detail && <span className="shrink-0 text-[#888888]">{detail}</span>}
                   </div>
                   <div className="h-1.5 w-full overflow-hidden rounded-full bg-black">
                     <div
                       className={`h-full transition-all duration-300 ${
-                        entry.status === 'error' ? 'bg-[#C94A4A]' : 'bg-[#3DDC97]'
+                        view.tone === 'error'
+                          ? 'bg-[#C94A4A]'
+                          : view.tone === 'paused'
+                            ? 'bg-[#555555]'
+                            : 'bg-[#3DDC97]'
                       }`}
                       style={{ width: `${pct}%` }}
                     />
                   </div>
+                  {view.note && (
+                    <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-[#C9B06B]">
+                      <Info className="h-3 w-3 shrink-0" />
+                      <span>{view.note}</span>
+                    </div>
+                  )}
                 </div>
               </div>
             );

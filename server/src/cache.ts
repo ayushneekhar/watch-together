@@ -14,6 +14,20 @@ export interface CacheEntry {
   durationSeconds: number;
   createdAt: number;
   lastAccessedAt: number;
+  // Google Drive copy (set once the rclone upload finished) so repeat downloads skip
+  // both encoding and uploading.
+  driveRemotePath?: string;
+  driveFileId?: string;
+  driveShareUrl?: string;
+  driveDownloadUrl?: string;
+  driveUploadedAt?: number;
+}
+
+export interface CacheDriveInfo {
+  driveRemotePath: string;
+  driveFileId: string;
+  driveShareUrl: string;
+  driveDownloadUrl: string;
 }
 
 export class TranscodeLruCache {
@@ -96,7 +110,16 @@ export class TranscodeLruCache {
     return evicted;
   }
 
-  deleteByJobId(jobId: string): boolean {
+  setDriveInfo(key: string, info: CacheDriveInfo): CacheEntry | undefined {
+    const entry = this.entries.get(key);
+    if (!entry) return undefined;
+    Object.assign(entry, info, { driveUploadedAt: Date.now() });
+    this.save();
+    return entry;
+  }
+
+  /** Remove an entry (and its local file). Returns the removed entry, if any. */
+  removeByJobId(jobId: string): CacheEntry | undefined {
     for (const [key, entry] of this.entries.entries()) {
       if (entry.jobId === jobId) {
         this.entries.delete(key);
@@ -106,10 +129,14 @@ export class TranscodeLruCache {
           // ignore
         }
         this.save();
-        return true;
+        return entry;
       }
     }
-    return false;
+    return undefined;
+  }
+
+  deleteByJobId(jobId: string): boolean {
+    return this.removeByJobId(jobId) !== undefined;
   }
 
   totalBytes(): number {

@@ -1,6 +1,7 @@
 import React from 'react';
 import { Check, Film, Loader2, Tv } from 'lucide-react';
 import type { DownloadEntry, MediaItem } from '../../shared/types';
+import { getCompactProgressLabel, isActiveDownloadStatus } from '../../shared/download-phases';
 import { formatDuration } from '../../shared/format';
 import { ticksToSeconds } from '../../shared/syncplay-engine';
 
@@ -15,10 +16,7 @@ export const PosterCard: React.FC<PosterCardProps> = ({ item, download, onClick,
   const imageUrl = wide ? item.thumbUrl || item.backdropUrl || item.posterUrl : item.posterUrl;
   const isDownloaded = download?.status === 'completed';
   const isActiveDownload =
-    download &&
-    (download.status === 'downloading' ||
-      download.status === 'transcoding' ||
-      download.status === 'queued');
+    download && isActiveDownloadStatus(download.status);
 
   const progressPct =
     item.runtimeTicks && item.playbackPositionTicks && item.runtimeTicks > 0
@@ -66,11 +64,7 @@ export const PosterCard: React.FC<PosterCardProps> = ({ item, download, onClick,
         {isActiveDownload && (
           <div className="absolute right-2 top-2 flex items-center gap-1 rounded bg-black/85 px-1.5 py-0.5 text-[10px] font-medium text-[#F5F5F5] border border-[#333333]">
             <Loader2 className="h-3 w-3 animate-spin text-[#3DDC97]" />
-            {download.status === 'transcoding'
-              ? `${Math.round((download.transcodeProgress || 0) * 100)}%`
-              : download.totalBytes > 0
-                ? `${Math.round((download.downloadedBytes / download.totalBytes) * 100)}%`
-                : '…'}
+            {getCompactProgressLabel(download) || '…'}
           </div>
         )}
 

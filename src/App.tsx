@@ -11,6 +11,7 @@ import {
   Users,
   WifiOff,
 } from 'lucide-react';
+import { isActiveDownloadStatus } from '../shared/download-phases';
 import { isLikelyTailscaleUrl } from '../shared/offline-mode';
 import { getPartnerCopy } from '../shared/partner';
 import { formatDisplayName, getRoomLocalCopyBadge } from '../shared/syncplay-enrichment';
@@ -462,7 +463,7 @@ export const App: React.FC = () => {
   }
 
   const activeDownloadCount = downloads.filter(
-    (d) => d.status === 'queued' || d.status === 'transcoding' || d.status === 'downloading',
+    (d) => isActiveDownloadStatus(d.status),
   ).length;
 
   const isOffline = Boolean(session.offline);
