@@ -96,6 +96,14 @@ const api: WatchTogetherApi = {
   voice: {
     getConfig: () => ipcRenderer.invoke('voice:getConfig'),
   },
+  tailscale: {
+    getStatus: () => ipcRenderer.invoke('tailscale:getStatus'),
+    connect: () => ipcRenderer.invoke('tailscale:connect'),
+    disconnect: () => ipcRenderer.invoke('tailscale:disconnect'),
+    reconnect: () => ipcRenderer.invoke('tailscale:reconnect'),
+    openGui: () => ipcRenderer.invoke('tailscale:openGui'),
+    openAuthUrl: (url) => ipcRenderer.invoke('tailscale:openAuthUrl', url),
+  },
   platform: process.platform,
 };
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
   Compass,
@@ -11,6 +11,7 @@ import {
   Users,
   WifiOff,
 } from 'lucide-react';
+import { isLikelyTailscaleUrl } from '../shared/offline-mode';
 import { getPartnerCopy } from '../shared/partner';
 import { formatDisplayName, getRoomLocalCopyBadge } from '../shared/syncplay-enrichment';
 import type {
@@ -21,6 +22,7 @@ import type {
   PlayerState,
   QualityProfile,
   SyncPlayState,
+  TailscaleStatus,
   UpdateState,
 } from '../shared/types';
 import { DiscoverView } from './components/DiscoverView';
@@ -32,6 +34,7 @@ import { MissingDownloadModal } from './components/MissingDownloadModal';
 import { OfflineLibraryView } from './components/OfflineLibraryView';
 import { SettingsView } from './components/SettingsView';
 import { SyncPlayBar } from './components/SyncPlayBar';
+import type { TailscaleBusyState, TailscaleControlProps } from './components/TailscaleRecoveryButton';
 import { useVoiceChat } from './voice/useVoiceChat';
 
 type NavTab = 'home' | 'discover' | 'downloads' | 'settings';
@@ -87,13 +90,33 @@ export const App: React.FC = () => {
   const [selectedItem, setSelectedItem] = useState<MediaItem | null>(null);
   const [reconnectingSession, setReconnectingSession] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [tailscaleStatus, setTailscaleStatus] = useState<TailscaleStatus | null>(null);
+  const [tailscaleBusy, setTailscaleBusy] = useState<TailscaleBusyState>(null);
+  const [tailscalePermissionDenied, setTailscalePermissionDenied] = useState(false);
+  const [libraryRefreshKey, setLibraryRefreshKey] = useState(0);
+  const autoConnectAttemptedRef = useRef(false);
 
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
     setToast(msg);
     setTimeout(() => {
       setToast((prev) => (prev === msg ? null : prev));
     }, 3500);
-  };
+  }, []);
+
+  const refreshTailscaleStatus = useCallback(async (): Promise<TailscaleStatus | null> => {
+    try {
+      const next = await window.watchTogether.tailscale.getStatus();
+      setTailscaleStatus(next);
+      if (next.permissionDenied) {
+        setTailscalePermissionDenied(true);
+      } else if (next.state === 'running' || next.state === 'stopped' || next.state === 'needs_login') {
+        setTailscalePermissionDenied(false);
+      }
+      return next;
+    } catch {
+      return null;
+    }
+  }, []);
 
   const voice = useVoiceChat({
     syncPlay,
@@ -106,13 +129,14 @@ export const App: React.FC = () => {
     let active = true;
     const init = async () => {
       try {
-        const [cfg, sess, dls, pState, spState, uState] = await Promise.all([
+        const [cfg, sess, dls, pState, spState, uState, tsStatus] = await Promise.all([
           window.watchTogether.settings.get(),
           window.watchTogether.auth.getSession(),
           window.watchTogether.downloads.list(),
           window.watchTogether.player.getState(),
           window.watchTogether.syncPlay.getState(),
           window.watchTogether.updates.getState(),
+          window.watchTogether.tailscale.getStatus().catch(() => null),
         ]);
         if (!active) return;
         setSettings(cfg);
@@ -121,6 +145,12 @@ export const App: React.FC = () => {
         setPlayer(pState);
         setSyncPlay(spState);
         setUpdateState(uState);
+        if (tsStatus) {
+          setTailscaleStatus(tsStatus);
+          if (tsStatus.permissionDenied) {
+            setTailscalePermissionDenied(true);
+          }
+        }
       } finally {
         if (active) setBooting(false);
       }
@@ -140,17 +170,23 @@ export const App: React.FC = () => {
     const unsubSync = window.watchTogether.syncPlay.onStateChanged(setSyncPlay);
     const unsubUpdate = window.watchTogether.updates.onStateChanged(setUpdateState);
 
+    const handleFocus = () => {
+      void refreshTailscaleStatus();
+    };
+    window.addEventListener('focus', handleFocus);
+
     return () => {
       active = false;
+      window.removeEventListener('focus', handleFocus);
       unsubSession();
       unsubDl();
       unsubPlayer();
       unsubSync();
       unsubUpdate();
     };
-  }, []);
+  }, [refreshTailscaleStatus, showToast]);
 
-  const handleReconnect = async () => {
+  const handleReconnect = useCallback(async () => {
     setReconnectingSession(true);
     try {
       const next = await window.watchTogether.auth.reconnect();
@@ -158,6 +194,7 @@ export const App: React.FC = () => {
         setSession(null);
       } else if (!next.offline) {
         setSession(next);
+        setLibraryRefreshKey((k) => k + 1);
         showToast('Back online — synced with Jellyfin');
       } else {
         setSession(next);
@@ -168,7 +205,200 @@ export const App: React.FC = () => {
     } finally {
       setReconnectingSession(false);
     }
-  };
+  }, [showToast]);
+
+  const handleOpenTailscaleGui = useCallback(async () => {
+    const res = await window.watchTogether.tailscale.openGui();
+    if (!res.ok) {
+      showToast(res.error || 'Could not open Tailscale app');
+    }
+  }, [showToast]);
+
+  const handleOpenTailscaleLogin = useCallback(
+    async (explicitUrl?: string) => {
+      const targetUrl = explicitUrl || tailscaleStatus?.authUrl;
+      if (targetUrl) {
+        const res = await window.watchTogether.tailscale.openAuthUrl(targetUrl);
+        if (res.ok) {
+          showToast('Opened Tailscale sign-in in your browser');
+          return;
+        }
+      }
+      await handleOpenTailscaleGui();
+    },
+    [handleOpenTailscaleGui, showToast, tailscaleStatus?.authUrl],
+  );
+
+  const handleConnectTailscale = useCallback(async (): Promise<boolean> => {
+    setTailscaleBusy('connecting');
+    try {
+      const res = await window.watchTogether.tailscale.connect();
+      if (res.permissionDenied) {
+        setTailscalePermissionDenied(true);
+        showToast('Tailscale needs elevated permission — open the Tailscale app');
+        return false;
+      }
+      if (res.needsLogin) {
+        setTailscaleStatus((prev) => ({
+          installed: true,
+          ...(prev || {}),
+          state: 'needs_login',
+          ...(res.authUrl ? { authUrl: res.authUrl } : {}),
+        }));
+        if (res.authUrl) {
+          await handleOpenTailscaleLogin(res.authUrl);
+        } else {
+          showToast('Tailscale requires signing in');
+        }
+        return false;
+      }
+      if (res.status) {
+        setTailscaleStatus(res.status);
+      } else {
+        await refreshTailscaleStatus();
+      }
+      if (res.ok) {
+        setTailscalePermissionDenied(false);
+        showToast('Tailscale connected');
+        return true;
+      }
+      showToast(res.error || 'Could not connect Tailscale');
+      return false;
+    } finally {
+      setTailscaleBusy(null);
+      void refreshTailscaleStatus();
+    }
+  }, [handleOpenTailscaleLogin, refreshTailscaleStatus, showToast]);
+
+  const handleDisconnectTailscale = useCallback(async (): Promise<boolean> => {
+    setTailscaleBusy('disconnecting');
+    try {
+      const res = await window.watchTogether.tailscale.disconnect();
+      if (res.permissionDenied) {
+        setTailscalePermissionDenied(true);
+        showToast('Tailscale needs elevated permission — open the Tailscale app');
+        return false;
+      }
+      if (res.status) {
+        setTailscaleStatus(res.status);
+      } else {
+        await refreshTailscaleStatus();
+      }
+      if (res.ok) {
+        setTailscalePermissionDenied(false);
+        showToast('Tailscale disconnected');
+        return true;
+      }
+      showToast(res.error || 'Could not disconnect Tailscale');
+      return false;
+    } finally {
+      setTailscaleBusy(null);
+      void refreshTailscaleStatus();
+    }
+  }, [refreshTailscaleStatus, showToast]);
+
+  const handleReconnectTailscale = useCallback(async (): Promise<boolean> => {
+    setTailscaleBusy('reconnecting');
+    try {
+      const res = await window.watchTogether.tailscale.reconnect();
+      if (res.permissionDenied) {
+        setTailscalePermissionDenied(true);
+        showToast('Tailscale needs elevated permission — open the Tailscale app');
+        return false;
+      }
+      if (res.needsLogin) {
+        setTailscaleStatus((prev) => ({
+          installed: true,
+          ...(prev || {}),
+          state: 'needs_login',
+          ...(res.authUrl ? { authUrl: res.authUrl } : {}),
+        }));
+        if (res.authUrl) {
+          await handleOpenTailscaleLogin(res.authUrl);
+        } else {
+          showToast('Tailscale requires signing in');
+        }
+        return false;
+      }
+      if (res.status) {
+        setTailscaleStatus(res.status);
+      } else {
+        await refreshTailscaleStatus();
+      }
+      if (res.ok) {
+        setTailscalePermissionDenied(false);
+        showToast('Tailscale reconnected');
+        return true;
+      }
+      showToast(res.error || 'Could not reconnect Tailscale');
+      return false;
+    } finally {
+      setTailscaleBusy(null);
+      void refreshTailscaleStatus();
+    }
+  }, [handleOpenTailscaleLogin, refreshTailscaleStatus, showToast]);
+
+  // Auto-connect Tailscale once on launch when enabled and using a Tailscale server URL
+  useEffect(() => {
+    if (booting || !settings || autoConnectAttemptedRef.current) return;
+    autoConnectAttemptedRef.current = true;
+
+    if (!settings.autoConnectTailscale || !isLikelyTailscaleUrl(settings.jellyfinUrl)) {
+      return;
+    }
+
+    let cancelled = false;
+    const runAutoConnect = async () => {
+      const status = await refreshTailscaleStatus();
+      if (cancelled || !status || !status.installed || status.state !== 'stopped') {
+        return;
+      }
+      setTailscaleBusy('connecting');
+      try {
+        const res = await window.watchTogether.tailscale.connect();
+        if (cancelled) return;
+        if (res.permissionDenied) {
+          setTailscalePermissionDenied(true);
+          return;
+        }
+        if (res.needsLogin) {
+          setTailscaleStatus((prev) => ({
+            installed: true,
+            ...(prev || {}),
+            state: 'needs_login',
+            ...(res.authUrl ? { authUrl: res.authUrl } : {}),
+          }));
+          return;
+        }
+        if (res.status) {
+          setTailscaleStatus(res.status);
+        } else {
+          await refreshTailscaleStatus();
+        }
+        if (res.ok) {
+          setTailscalePermissionDenied(false);
+          showToast('Tailscale connected automatically');
+          const next = await window.watchTogether.auth.reconnect().catch(() => null);
+          if (!cancelled && next) {
+            setSession(next);
+          }
+          if (!cancelled) {
+            setLibraryRefreshKey((k) => k + 1);
+          }
+        }
+      } finally {
+        if (!cancelled) {
+          setTailscaleBusy(null);
+          void refreshTailscaleStatus();
+        }
+      }
+    };
+
+    void runAutoConnect();
+    return () => {
+      cancelled = true;
+    };
+  }, [booting, refreshTailscaleStatus, settings, showToast]);
 
   const handleStartDownload = async (itemId: string, quality: QualityProfile) => {
     await window.watchTogether.downloads.start({ itemId, quality });
@@ -242,6 +472,43 @@ export const App: React.FC = () => {
     : null;
   const partner = getPartnerCopy(session.username);
   const isMac = window.watchTogether.platform === 'darwin';
+  const showTailscaleSidebar = Boolean(
+    tailscaleStatus?.installed || isLikelyTailscaleUrl(session.serverUrl),
+  );
+
+  const tailscaleControls: TailscaleControlProps = {
+    status: tailscaleStatus,
+    busy: tailscaleBusy,
+    permissionDenied: tailscalePermissionDenied,
+    onConnect: handleConnectTailscale,
+    onReconnect: handleReconnectTailscale,
+    onOpenLogin: () => handleOpenTailscaleLogin(),
+    onOpenGui: handleOpenTailscaleGui,
+  };
+
+  const handleSidebarTailscaleToggle = async () => {
+    if (tailscaleBusy) return;
+    if (tailscalePermissionDenied || tailscaleStatus?.permissionDenied) {
+      await handleOpenTailscaleGui();
+      return;
+    }
+    if (tailscaleStatus?.state === 'needs_login') {
+      await handleOpenTailscaleLogin();
+      return;
+    }
+    if (tailscaleStatus?.state === 'running') {
+      await handleDisconnectTailscale();
+    } else {
+      const ok = await handleConnectTailscale();
+      if (ok) {
+        if (isOffline) {
+          await handleReconnect();
+        } else {
+          setLibraryRefreshKey((k) => k + 1);
+        }
+      }
+    }
+  };
 
   return (
     <div className="flex h-full w-full flex-col bg-black text-[#F5F5F5]">
@@ -287,6 +554,100 @@ export const App: React.FC = () => {
               onClick={() => setTab('settings')}
             />
           </nav>
+
+          {/* Tailscale compact status & toggle */}
+          {showTailscaleSidebar && (
+            <div className="border-t border-[#1A1A1A] px-4 py-2.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex min-w-0 items-center gap-1.5 truncate text-[11px] font-medium">
+                  {tailscaleBusy || tailscaleStatus?.state === 'starting' ? (
+                    <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[#E6C56B]" />
+                  ) : (
+                    <span
+                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                        tailscaleStatus?.state === 'running'
+                          ? 'bg-[#3DDC97]'
+                          : tailscaleStatus?.state === 'needs_login' ||
+                              tailscalePermissionDenied ||
+                              tailscaleStatus?.permissionDenied
+                            ? 'bg-[#E6C56B]'
+                            : 'bg-[#555555]'
+                      }`}
+                    />
+                  )}
+                  <span
+                    className={`truncate ${
+                      tailscaleStatus?.state === 'running' && !tailscaleBusy
+                        ? 'text-[#F5F5F5]'
+                        : tailscaleBusy ||
+                            tailscaleStatus?.state === 'starting' ||
+                            tailscaleStatus?.state === 'needs_login'
+                          ? 'text-[#E6C56B]'
+                          : 'text-[#9A9A9A]'
+                    }`}
+                  >
+                    {tailscaleBusy === 'connecting' || tailscaleStatus?.state === 'starting'
+                      ? 'Connecting…'
+                      : tailscaleBusy === 'reconnecting'
+                        ? 'Reconnecting…'
+                        : tailscaleBusy === 'disconnecting'
+                          ? 'Disconnecting…'
+                          : tailscaleStatus?.state === 'running'
+                            ? 'Tailscale On'
+                            : tailscaleStatus?.state === 'needs_login'
+                              ? 'Needs Login'
+                              : tailscaleStatus && !tailscaleStatus.installed
+                                ? 'Tailscale Missing'
+                                : 'Tailscale Off'}
+                  </span>
+                </span>
+
+                {tailscalePermissionDenied || tailscaleStatus?.permissionDenied ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenTailscaleGui()}
+                    className="shrink-0 rounded border border-[#333333] bg-[#141414] px-2 py-0.5 text-[10px] font-medium text-[#E6C56B] hover:border-[#E6C56B]"
+                  >
+                    Open App
+                  </button>
+                ) : tailscaleStatus?.state === 'needs_login' ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenTailscaleLogin()}
+                    className="shrink-0 rounded border border-[#524522] bg-[#1F1A0D] px-2 py-0.5 text-[10px] font-medium text-[#E6C56B] hover:border-[#E6C56B]"
+                  >
+                    Sign in
+                  </button>
+                ) : tailscaleStatus?.installed !== false ? (
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={tailscaleStatus?.state === 'running'}
+                    aria-label={
+                      tailscaleStatus?.state === 'running'
+                        ? 'Disconnect Tailscale'
+                        : 'Connect Tailscale'
+                    }
+                    disabled={tailscaleBusy !== null}
+                    onClick={() => void handleSidebarTailscaleToggle()}
+                    className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full border transition-colors disabled:opacity-50 ${
+                      tailscaleStatus?.state === 'running'
+                        ? 'border-[#3DDC97]/60 bg-[#0D261B]'
+                        : 'border-[#2A2A2A] bg-[#141414]'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-2.5 w-2.5 rounded-full transition-transform ${
+                        tailscaleStatus?.state === 'running'
+                          ? 'translate-x-3.5 bg-[#3DDC97]'
+                          : 'translate-x-0.5 bg-[#666666]'
+                      }`}
+                    />
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          )}
 
           {/* Footer user & connection indicator */}
           <div className="border-t border-[#1A1A1A] px-4 py-3 text-xs">
@@ -418,14 +779,18 @@ export const App: React.FC = () => {
                   serverUrl={session.serverUrl}
                   serverName={session.serverName}
                   reconnecting={reconnectingSession}
+                  tailscale={tailscaleControls}
                   onReconnect={handleReconnect}
                   onPlaySolo={(id) => handlePlaySolo(id, false)}
                 />
               ) : (
                 <HomeView
                   downloads={downloads}
+                  serverUrl={session.serverUrl}
                   subtitle={partner.librarySubtitle}
                   seerrConnected={session.seerrConnected}
+                  refreshKey={libraryRefreshKey}
+                  tailscale={tailscaleControls}
                   onSelectItem={setSelectedItem}
                 />
               ))}

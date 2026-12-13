@@ -38,6 +38,7 @@ export interface AppSettings {
   smartDownloadsEnabled: boolean;
   smartDownloadsKeepNext: number;
   smartDownloadsAutoDeleteDays: number;
+  autoConnectTailscale: boolean;
 }
 
 export interface MediaStreamInfo {
@@ -326,6 +327,31 @@ export interface TranscoderHealth {
   error?: string;
 }
 
+export type TailscaleConnectionState =
+  | 'running'
+  | 'stopped'
+  | 'needs_login'
+  | 'starting'
+  | 'unknown';
+
+export interface TailscaleStatus {
+  installed: boolean;
+  state: TailscaleConnectionState;
+  authUrl?: string;
+  selfName?: string;
+  permissionDenied?: boolean;
+  error?: string;
+}
+
+export interface TailscaleActionResult {
+  ok: boolean;
+  needsLogin?: boolean;
+  authUrl?: string;
+  permissionDenied?: boolean;
+  error?: string;
+  status?: TailscaleStatus;
+}
+
 export interface WatchTogetherApi {
   auth: {
     getSession: () => Promise<AuthSession | null>;
@@ -440,6 +466,14 @@ export interface WatchTogetherApi {
   };
   voice: {
     getConfig: () => Promise<VoiceConnectionConfig>;
+  };
+  tailscale: {
+    getStatus: () => Promise<TailscaleStatus>;
+    connect: () => Promise<TailscaleActionResult>;
+    disconnect: () => Promise<TailscaleActionResult>;
+    reconnect: () => Promise<TailscaleActionResult>;
+    openGui: () => Promise<{ ok: boolean; error?: string }>;
+    openAuthUrl: (url: string) => Promise<{ ok: boolean; error?: string }>;
   };
   platform: string;
 }

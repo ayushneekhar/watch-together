@@ -165,6 +165,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           />
         </label>
 
+        <label className="flex cursor-pointer items-center justify-between rounded-lg border border-[#242424] bg-black px-3.5 py-3">
+          <div>
+            <div className="text-xs font-medium text-[#F5F5F5]">
+              Auto-connect Tailscale on launch
+            </div>
+            <div className="text-[11px] text-[#777777]">
+              Automatically connect Tailscale when Watch Together opens if your server uses a Tailscale address
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            checked={settings.autoConnectTailscale}
+            onChange={(e) => void updatePatch({ autoConnectTailscale: e.target.checked })}
+            className="h-4 w-4 accent-[#3DDC97]"
+          />
+        </label>
+
         {/* Smart Downloads */}
         <div className="rounded-lg border border-[#242424] bg-black px-3.5 py-3">
           <label className="flex cursor-pointer items-center justify-between gap-4">

@@ -17,12 +17,17 @@ import { isLikelyTailscaleUrl } from '../../shared/offline-mode';
 import { isEntryWatched } from '../../shared/smart-downloads';
 import { ticksToSeconds } from '../../shared/syncplay-engine';
 import type { DownloadEntry } from '../../shared/types';
+import {
+  TailscaleRecoveryButton,
+  type TailscaleControlProps,
+} from './TailscaleRecoveryButton';
 
 interface OfflineLibraryViewProps {
   downloads: DownloadEntry[];
   serverUrl: string;
   serverName: string;
   reconnecting: boolean;
+  tailscale: TailscaleControlProps;
   onReconnect: () => Promise<void>;
   onPlaySolo: (itemId: string) => Promise<void>;
 }
@@ -32,6 +37,7 @@ export const OfflineLibraryView: React.FC<OfflineLibraryViewProps> = ({
   serverUrl,
   serverName,
   reconnecting,
+  tailscale,
   onReconnect,
   onPlaySolo,
 }) => {
@@ -120,13 +126,13 @@ export const OfflineLibraryView: React.FC<OfflineLibraryViewProps> = ({
       </div>
 
       {/* Friendly Connection Notice */}
-      <div className="flex flex-col gap-2 rounded-xl border border-[#242424] bg-[#141414] px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex flex-col gap-3 rounded-xl border border-[#242424] bg-[#141414] px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="text-xs leading-relaxed text-[#CCCCCC]">
           <span>
             Can&apos;t reach <span className="font-medium text-[#F5F5F5]">{serverName}</span> right
             now.{' '}
             {isTailscale
-              ? 'Make sure Wi-Fi and Tailscale are on, then click Reconnect.'
+              ? 'Make sure Wi-Fi and Tailscale are on, then reconnect.'
               : 'Check your connection and click Reconnect.'}
           </span>
           <span className="text-[#888888]">
@@ -134,12 +140,21 @@ export const OfflineLibraryView: React.FC<OfflineLibraryViewProps> = ({
             Watch progress saves locally and syncs automatically once back online.
           </span>
         </div>
-        {dirtyCount > 0 && (
-          <span className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-[#3DDC97]/40 bg-[#0D261B] px-2.5 py-1 text-[11px] font-medium text-[#3DDC97]">
-            <Clock className="h-3 w-3" />
-            {dirtyCount} update{dirtyCount === 1 ? '' : 's'} queued to sync
-          </span>
-        )}
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          {isTailscale && (
+            <TailscaleRecoveryButton
+              {...tailscale}
+              compact
+              onAfterRecovered={onReconnect}
+            />
+          )}
+          {dirtyCount > 0 && (
+            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-[#3DDC97]/40 bg-[#0D261B] px-2.5 py-1 text-[11px] font-medium text-[#3DDC97]">
+              <Clock className="h-3 w-3" />
+              {dirtyCount} update{dirtyCount === 1 ? '' : 's'} queued to sync
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Filter pills */}

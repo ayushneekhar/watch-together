@@ -20,6 +20,7 @@ import { MpvController } from './mpv';
 import { SeerrClient } from './seerr';
 import { AppStorage } from './storage';
 import { SyncPlayManager } from './syncplay';
+import { isAllowedTailscaleAuthUrl, TailscaleService } from './tailscale';
 
 let mainWindow: BrowserWindow | null = null;
 let storage: AppStorage;
@@ -28,6 +29,7 @@ let seerr: SeerrClient;
 let downloads: DownloadManager;
 let mpv: MpvController;
 let syncPlay: SyncPlayManager;
+let tailscale: TailscaleService;
 
 let currentSession: AuthSession | null = null;
 let updateState: UpdateState = { status: 'idle' };
@@ -634,6 +636,20 @@ function registerIpcHandlers(): void {
       deviceName,
     };
   });
+
+  // Tailscale
+  ipcMain.handle('tailscale:getStatus', () => tailscale.getStatus());
+  ipcMain.handle('tailscale:connect', () => tailscale.connect());
+  ipcMain.handle('tailscale:disconnect', () => tailscale.disconnect());
+  ipcMain.handle('tailscale:reconnect', () => tailscale.reconnect());
+  ipcMain.handle('tailscale:openGui', () => tailscale.openGui());
+  ipcMain.handle('tailscale:openAuthUrl', async (_evt, url: string) => {
+    if (typeof url !== 'string' || !isAllowedTailscaleAuthUrl(url)) {
+      return { ok: false, error: 'Blocked invalid Tailscale sign-in URL.' };
+    }
+    await shell.openExternal(url);
+    return { ok: true };
+  });
 }
 
 function createWindow(): void {
@@ -697,6 +713,7 @@ if (!gotLock) {
     downloads = new DownloadManager(storage, jellyfin);
     mpv = new MpvController(process.resourcesPath);
     syncPlay = new SyncPlayManager(jellyfin, mpv, downloads, storage);
+    tailscale = new TailscaleService();
 
     downloads.on('updated', (entries: DownloadEntry[]) => {
       sendToRenderer('downloads:updated', entries);

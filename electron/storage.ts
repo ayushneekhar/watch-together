@@ -49,6 +49,7 @@ export function getDefaultSettings(): AppSettings {
     smartDownloadsEnabled: false,
     smartDownloadsKeepNext: 2,
     smartDownloadsAutoDeleteDays: 3,
+    autoConnectTailscale: true,
   };
 }
 

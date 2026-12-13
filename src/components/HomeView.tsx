@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Film, Loader2, Plus, RefreshCw, Search, Tv, X } from 'lucide-react';
+import { isLikelyTailscaleUrl } from '../../shared/offline-mode';
 import type {
   DownloadEntry,
   HomeData,
@@ -10,11 +11,18 @@ import type {
 import { DragScrollRow } from './DragScrollRow';
 import { PosterCard } from './PosterCard';
 import { SeerrRequestModal } from './SeerrRequestModal';
+import {
+  TailscaleRecoveryButton,
+  type TailscaleControlProps,
+} from './TailscaleRecoveryButton';
 
 interface HomeViewProps {
   downloads: DownloadEntry[];
+  serverUrl: string;
   subtitle: string;
   seerrConnected: boolean;
+  refreshKey?: number;
+  tailscale: TailscaleControlProps;
   onSelectItem: (item: MediaItem) => void;
 }
 
@@ -33,8 +41,11 @@ function seerrBadgeLabel(status?: number): { label: string; cls: string } {
 
 export const HomeView: React.FC<HomeViewProps> = ({
   downloads,
+  serverUrl,
   subtitle,
   seerrConnected,
+  refreshKey = 0,
+  tailscale,
   onSelectItem,
 }) => {
   const [data, setData] = useState<HomeData | null>(null);
@@ -64,7 +75,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
   useEffect(() => {
     void loadHome();
-  }, []);
+  }, [refreshKey]);
 
   useEffect(() => {
     const q = searchQuery.trim();
@@ -163,8 +174,32 @@ export const HomeView: React.FC<HomeViewProps> = ({
       </div>
 
       {error && (
-        <div className="rounded-lg border border-[#4D1F1F] bg-[#1F0D0D] px-4 py-3 text-xs text-[#F28B82]">
-          {error}
+        <div className="flex flex-col gap-3 rounded-xl border border-[#4D1F1F] bg-[#1F0D0D] px-4 py-3 text-xs text-[#F28B82] sm:flex-row sm:items-center sm:justify-between">
+          <div className="min-w-0">
+            <div className="font-medium">{error}</div>
+            {isLikelyTailscaleUrl(serverUrl) && tailscale.status?.installed !== false && (
+              <div className="mt-0.5 text-[11px] text-[#D99B95]">
+                Your server uses Tailscale. Connect or reconnect Tailscale to reload your library.
+              </div>
+            )}
+          </div>
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            {isLikelyTailscaleUrl(serverUrl) && (
+              <TailscaleRecoveryButton
+                {...tailscale}
+                compact
+                onAfterRecovered={loadHome}
+              />
+            )}
+            <button
+              type="button"
+              onClick={() => void loadHome()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#4D1F1F] bg-black/50 px-3 py-1.5 text-xs font-medium text-[#F5F5F5] hover:border-[#3DDC97]"
+            >
+              <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
+              Retry
+            </button>
+          </div>
         </div>
       )}
 
