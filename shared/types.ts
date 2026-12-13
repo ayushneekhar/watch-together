@@ -114,6 +114,7 @@ export interface DownloadedSubtitle {
   title: string;
   codec: string;
   filePath: string;
+  streamIndex?: number;
 }
 
 export interface DownloadEntry {
@@ -193,6 +194,7 @@ export interface MpvTrack {
   codec?: string;
   selected: boolean;
   external?: boolean;
+  externalFilename?: string;
 }
 
 export interface PlayerState {

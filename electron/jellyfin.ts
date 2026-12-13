@@ -73,6 +73,63 @@ export interface JellyfinRawGroupInfo {
   LastUpdatedAt: string;
 }
 
+export interface JellyfinGeneralCommand {
+  Name?: string;
+  ControllingUserId?: string;
+  Arguments?: Record<string, unknown>;
+}
+
+export type ParsedSubtitleStreamCommand =
+  | { matched: false }
+  | { matched: true; index: number };
+
+/**
+ * Parse a Jellyfin WebSocket `GeneralCommand` payload for `SetSubtitleStreamIndex`.
+ * Returns `{ matched: true, index }` where `index < 0` means disable subtitles,
+ * or `{ matched: false }` for unrelated or malformed commands.
+ */
+export function parseSetSubtitleStreamIndexCommand(data: unknown): ParsedSubtitleStreamCommand {
+  if (!data || typeof data !== 'object') return { matched: false };
+  const record = data as Record<string, unknown>;
+  const rawName = record.Name ?? record.name;
+  if (typeof rawName !== 'string' || rawName.trim().toLowerCase() !== 'setsubtitlestreamindex') {
+    return { matched: false };
+  }
+
+  const rawArgs = record.Arguments ?? record.arguments;
+  const args =
+    rawArgs && typeof rawArgs === 'object' ? (rawArgs as Record<string, unknown>) : undefined;
+  const rawIndex = args ? (args.Index ?? args.index) : undefined;
+
+  if (rawIndex === null || rawIndex === undefined || rawIndex === '') {
+    return { matched: true, index: -1 };
+  }
+
+  if (typeof rawIndex === 'number') {
+    if (!Number.isInteger(rawIndex)) return { matched: false };
+    return { matched: true, index: rawIndex < 0 ? -1 : rawIndex };
+  }
+
+  if (typeof rawIndex === 'string') {
+    const trimmed = rawIndex.trim();
+    if (!trimmed) return { matched: true, index: -1 };
+    if (!/^-?\d+$/.test(trimmed)) return { matched: false };
+    const parsed = Number.parseInt(trimmed, 10);
+    if (!Number.isSafeInteger(parsed)) return { matched: false };
+    return { matched: true, index: parsed < 0 ? -1 : parsed };
+  }
+
+  return { matched: false };
+}
+
+export const JELLYFIN_SESSION_CAPABILITIES = {
+  PlayableMediaTypes: ['Video'],
+  SupportedCommands: ['PlayState', 'Play', 'SetSubtitleStreamIndex'],
+  SupportsMediaControl: true,
+  SupportsRemoteControl: true,
+  SupportsPersistentIdentifier: true,
+} as const;
+
 interface RawMediaStream {
   Index: number;
   Type: string;
@@ -292,10 +349,12 @@ export class JellyfinClient extends EventEmitter {
     };
   }
 
-  async getItem(itemId: string): Promise<MediaItem> {
+  async getItem(itemId: string, opts?: { timeoutMs?: number }): Promise<MediaItem> {
     const uid = encodeURIComponent(this.userId);
     const raw = await this.request<RawBaseItem>(
       `/Users/${uid}/Items/${encodeURIComponent(itemId)}?Fields=Overview,MediaSources,Genres`,
+      {},
+      { timeoutMs: opts?.timeoutMs },
     );
     return this.mapItem(raw);
   }
@@ -710,6 +769,8 @@ export class JellyfinClient extends EventEmitter {
           this.emit('syncplay-command', msg.Data as SyncPlayServerCommand);
         } else if (msg.MessageType === 'SyncPlayGroupUpdate' && msg.Data) {
           this.emit('syncplay-group-update', msg.Data as JellyfinGroupUpdateEvent);
+        } else if (msg.MessageType === 'GeneralCommand' && msg.Data) {
+          this.emit('general-command', msg.Data as JellyfinGeneralCommand);
         }
       } catch {
         // ignore malformed frames
@@ -735,12 +796,7 @@ export class JellyfinClient extends EventEmitter {
       '/Sessions/Capabilities/Full',
       {
         method: 'POST',
-        body: JSON.stringify({
-          PlayableMediaTypes: ['Video'],
-          SupportedCommands: ['PlayState', 'Play'],
-          SupportsMediaControl: true,
-          SupportsPersistentIdentifier: true,
-        }),
+        body: JSON.stringify(JELLYFIN_SESSION_CAPABILITIES),
       },
       { expectVoid: true },
     );

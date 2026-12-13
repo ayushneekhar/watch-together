@@ -27,6 +27,7 @@ import type {
   DownloadedSubtitle,
   LocalFileMatchCandidate,
   MediaItem,
+  MediaStreamInfo,
   QualityProfile,
   TranscoderHealth,
   WatchedCleanupSummary,
@@ -1223,6 +1224,176 @@ export class DownloadManager extends EventEmitter {
     }
   }
 
+  private buildSubtitleTarget(
+    item: MediaItem,
+    stream: MediaStreamInfo,
+    entry?: DownloadEntry,
+  ): { targetDir: string; subPath: string; ext: string } {
+    const ext = this.jellyfin.subtitleExtensionForCodec(stream.codec);
+    const langTag = sanitizeFilename(stream.language || `track${stream.index}`, `sub${stream.index}`);
+    if (entry && !entry.isLinked && entry.filePath) {
+      const parsed = path.parse(entry.filePath);
+      return {
+        targetDir: parsed.dir,
+        subPath: path.join(parsed.dir, `${parsed.name}.${langTag}.${stream.index}.${ext}`),
+        ext,
+      };
+    }
+    const targetDir = path.join(
+      this.storage.getSettings().downloadDir,
+      'subtitles',
+      sanitizeFilename(item.id, 'item'),
+    );
+    const baseName = sanitizeFilename(item.name || item.id, 'subtitle');
+    return {
+      targetDir,
+      subPath: path.join(targetDir, `${baseName}.${langTag}.${stream.index}.${ext}`),
+      ext,
+    };
+  }
+
+  private hasNonEmptyFile(filePath: string): boolean {
+    try {
+      return fs.existsSync(filePath) && fs.statSync(filePath).size > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  private upsertEntrySubtitle(entry: DownloadEntry, sub: DownloadedSubtitle): void {
+    const idx = entry.subtitles.findIndex(
+      (existing) =>
+        existing.filePath === sub.filePath ||
+        (sub.streamIndex !== undefined && existing.streamIndex === sub.streamIndex),
+    );
+    if (idx >= 0) {
+      entry.subtitles[idx] = sub;
+    } else {
+      entry.subtitles.push(sub);
+    }
+    entry.updatedAt = Date.now();
+    this.persistAndEmit(true);
+  }
+
+  /**
+   * Download a specific Jellyfin subtitle stream for an item (external or text-extractable).
+   * Reuses an existing non-empty local copy if already downloaded, and persists it onto
+   * the tracked DownloadEntry when one exists.
+   */
+  async downloadSubtitleForItem(
+    item: MediaItem,
+    stream: MediaStreamInfo,
+    opts?: { timeoutMs?: number },
+  ): Promise<DownloadedSubtitle | null> {
+    const entry = this.findCompletedByItemId(item.id);
+    const mediaSourceId = item.mediaSourceId || entry?.mediaSourceId || item.id;
+    const { targetDir, subPath, ext } = this.buildSubtitleTarget(item, stream, entry);
+
+    const existing = entry?.subtitles.find(
+      (s) => s.streamIndex === stream.index || s.filePath === subPath,
+    );
+    if (existing && this.hasNonEmptyFile(existing.filePath)) {
+      if (existing.streamIndex === undefined) {
+        existing.streamIndex = stream.index;
+        this.persistAndEmit(true);
+      }
+      return existing;
+    }
+
+    if (!entry && this.hasNonEmptyFile(subPath)) {
+      return {
+        language: stream.language || 'und',
+        title: stream.displayTitle || stream.title || stream.language || `Subtitle ${stream.index}`,
+        codec: ext,
+        filePath: subPath,
+        streamIndex: stream.index,
+      };
+    }
+
+    const url = this.jellyfin.getSubtitleDownloadUrl(item.id, mediaSourceId, stream);
+    const res = await fetch(url, {
+      headers: { Authorization: this.jellyfin.buildAuthHeader(true) },
+      signal: AbortSignal.timeout(opts?.timeoutMs ?? 12_000),
+    });
+    if (!res.ok) return null;
+
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length === 0) return null;
+
+    fs.mkdirSync(targetDir, { recursive: true });
+    fs.writeFileSync(subPath, buf);
+
+    const downloaded: DownloadedSubtitle = {
+      language: stream.language || 'und',
+      title: stream.displayTitle || stream.title || stream.language || `Subtitle ${stream.index}`,
+      codec: ext,
+      filePath: subPath,
+      streamIndex: stream.index,
+    };
+
+    if (entry) {
+      this.upsertEntrySubtitle(entry, downloaded);
+    }
+    return downloaded;
+  }
+
+  /**
+   * Check an item's Jellyfin external text subtitles and download any that aren't
+   * already present locally. Returns only newly downloaded subtitles.
+   */
+  async syncNewExternalSubtitles(
+    item: MediaItem,
+    opts?: { timeoutMs?: number },
+  ): Promise<DownloadedSubtitle[]> {
+    const externalSubs = (item.streams || []).filter(
+      (s) => s.type === 'Subtitle' && s.isExternal && s.isTextSubtitleStream !== false,
+    );
+    if (externalSubs.length === 0) return [];
+
+    const entry = this.findCompletedByItemId(item.id);
+    const newlyDownloaded: DownloadedSubtitle[] = [];
+
+    for (const sub of externalSubs) {
+      const { subPath } = this.buildSubtitleTarget(item, sub, entry);
+      const alreadyTracked = entry?.subtitles.find(
+        (existing) => existing.streamIndex === sub.index || existing.filePath === subPath,
+      );
+      if (alreadyTracked && this.hasNonEmptyFile(alreadyTracked.filePath)) {
+        if (alreadyTracked.streamIndex === undefined) {
+          alreadyTracked.streamIndex = sub.index;
+          this.persistAndEmit(true);
+        }
+        continue;
+      }
+      if (this.hasNonEmptyFile(subPath)) {
+        if (entry) {
+          const ext = this.jellyfin.subtitleExtensionForCodec(sub.codec);
+          this.upsertEntrySubtitle(entry, {
+            language: sub.language || 'und',
+            title: sub.displayTitle || sub.title || sub.language || `Subtitle ${sub.index}`,
+            codec: ext,
+            filePath: subPath,
+            streamIndex: sub.index,
+          });
+        }
+        continue;
+      }
+
+      try {
+        const downloaded = await this.downloadSubtitleForItem(item, sub, {
+          timeoutMs: opts?.timeoutMs ?? 3_000,
+        });
+        if (downloaded) {
+          newlyDownloaded.push(downloaded);
+        }
+      } catch {
+        // Best-effort: skip individual failed subtitle
+      }
+    }
+
+    return newlyDownloaded;
+  }
+
   private async fetchExternalSubtitles(
     entry: DownloadEntry,
     item: MediaItem,
@@ -1256,6 +1427,7 @@ export class DownloadManager extends EventEmitter {
           title: sub.displayTitle || sub.title || sub.language || `Subtitle ${sub.index}`,
           codec: ext,
           filePath: subPath,
+          streamIndex: sub.index,
         });
       } catch {
         // skip individual failed subtitle

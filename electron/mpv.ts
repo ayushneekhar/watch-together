@@ -23,6 +23,7 @@ interface RawMpvTrack {
   codec?: string;
   selected?: boolean;
   external?: boolean;
+  'external-filename'?: string;
 }
 
 export interface MpvOpenOptions {
@@ -304,8 +305,18 @@ export class MpvController extends EventEmitter {
   }
 
   async setSubTrack(trackId: number | 'no'): Promise<void> {
-    if (!this.socket) return;
+    if (!this.socket || this.socket.destroyed) return;
     await this.sendCommand(['set_property', 'sid', trackId]);
+  }
+
+  async addSubtitle(filePath: string, select = true): Promise<void> {
+    if (!filePath || !this.socket || this.socket.destroyed) return;
+    await this.sendCommand(['sub-add', filePath, select ? 'select' : 'auto']);
+  }
+
+  async disableSubtitles(): Promise<void> {
+    if (!this.socket || this.socket.destroyed) return;
+    await this.sendCommand(['set_property', 'sid', 'no']);
   }
 
   async showOsd(text: string, durationMs = 2400): Promise<void> {
@@ -538,6 +549,7 @@ export class MpvController extends EventEmitter {
           codec: t.codec,
           selected: Boolean(t.selected),
           external: Boolean(t.external),
+          externalFilename: typeof t['external-filename'] === 'string' ? t['external-filename'] : undefined,
         }));
       this.emitState(true);
     } else if (name === 'aid') {
