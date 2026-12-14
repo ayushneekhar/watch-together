@@ -5,7 +5,12 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { sanitizeFilename } from '../../shared/download-utils';
 import type { ResolvedMediaItem } from './auth';
-import { TranscodeLruCache, type CacheEntry, type TranscodeProfile } from './cache';
+import {
+  TranscodeLruCache,
+  buildTranscodeCacheKey,
+  type CacheEntry,
+  type TranscodeProfile,
+} from './cache';
 import { buildDriveObjectName } from '../../shared/drive';
 import { TEXT_SUB_CONVERT_CODECS, TEXT_SUB_COPY_CODECS } from '../../shared/subtitle-codecs';
 import type { DriveUploader, DriveUploadHandle } from './drive';
@@ -21,6 +26,52 @@ export type TranscodeJobStatus = 'queued' | 'encoding' | 'uploading' | 'ready' |
 
 /** Don't retry a failed Drive upload of the same cached encode more often than this. */
 const DRIVE_RETRY_COOLDOWN_MS = 30 * 60 * 1000;
+
+export type TranscodeEncoder = 'hevc_nvenc' | 'libx265' | 'h264_nvenc' | 'libx264';
+
+interface ProfileEncodingConfig {
+  maxHeight: number;
+  hevcNvencCq: string;
+  libx265Crf: string;
+  h264NvencCq: string;
+  libx264Crf: string;
+  maxRate: string;
+  bufSize: string;
+  audioBitrate: string;
+}
+
+const PROFILE_CONFIG: Record<TranscodeProfile, ProfileEncodingConfig> = {
+  '1080p': {
+    maxHeight: 1080,
+    hevcNvencCq: '26',
+    libx265Crf: '24',
+    h264NvencCq: '23',
+    libx264Crf: '22',
+    maxRate: '3000k',
+    bufSize: '6000k',
+    audioBitrate: '128k',
+  },
+  '720p': {
+    maxHeight: 720,
+    hevcNvencCq: '28',
+    libx265Crf: '26',
+    h264NvencCq: '25',
+    libx264Crf: '24',
+    maxRate: '1500k',
+    bufSize: '3000k',
+    audioBitrate: '96k',
+  },
+  '540p': {
+    maxHeight: 540,
+    hevcNvencCq: '30',
+    libx265Crf: '28',
+    h264NvencCq: '27',
+    libx264Crf: '26',
+    maxRate: '950k',
+    bufSize: '1900k',
+    audioBitrate: '80k',
+  },
+};
 
 export interface TranscodeJobInfo {
   id: string;
@@ -42,7 +93,7 @@ export interface TranscodeJobInfo {
   sizeBytes: number;
   durationSeconds: number;
   fileName: string;
-  encoder?: 'h264_nvenc' | 'libx264';
+  encoder?: TranscodeEncoder;
   error?: string;
   createdAt: number;
   updatedAt: number;
@@ -118,6 +169,9 @@ export class TranscoderManager {
   private drive?: DriveUploader;
   private driveFailedAt = new Map<string, number>();
   public nvencSupported = false;
+  public hevcNvencSupported = false;
+  public h264NvencSupported = false;
+  public libx265Supported = false;
 
   constructor(opts: TranscoderOptions) {
     this.ffmpegPath = opts.ffmpegPath;
@@ -156,8 +210,14 @@ export class TranscoderManager {
       const { stdout } = await execFileAsync(this.ffmpegPath, ['-hide_banner', '-encoders'], {
         timeout: 8000,
       });
-      this.nvencSupported = stdout.includes('h264_nvenc');
+      this.hevcNvencSupported = stdout.includes('hevc_nvenc');
+      this.h264NvencSupported = stdout.includes('h264_nvenc');
+      this.libx265Supported = stdout.includes('libx265');
+      this.nvencSupported = this.hevcNvencSupported || this.h264NvencSupported;
     } catch {
+      this.hevcNvencSupported = false;
+      this.h264NvencSupported = false;
+      this.libx265Supported = false;
       this.nvencSupported = false;
     }
     return this.nvencSupported;
@@ -213,7 +273,7 @@ export class TranscoderManager {
   }
 
   startOrGetJob(item: ResolvedMediaItem, profile: TranscodeProfile): TranscodeJobInfo {
-    const key = `${item.id}:${profile}`;
+    const key = buildTranscodeCacheKey(item.id, profile);
 
     // 1. Existing in-flight job (queued / encoding / uploading)
     const existingId = this.keyToJobId.get(key);
@@ -357,7 +417,7 @@ export class TranscoderManager {
 
     const objectName = buildDriveObjectName({
       itemId: job.itemId,
-      title: job.fileName.replace(/\.[^.]+$/, '').replace(/\s*\[(1080p|720p)\]$/, ''),
+      title: job.fileName.replace(/\.[^.]+$/, '').replace(/\s*\[(1080p|720p|540p)\]$/, ''),
       profile: job.profile,
       extension: path.extname(job.outputPath).slice(1) || 'mkv',
     });
@@ -450,18 +510,49 @@ export class TranscoderManager {
     }
   }
 
+  getEncoderAttempts(
+    cudaDecodeEligible: boolean,
+  ): Array<{ encoder: TranscodeEncoder; useCudaDecode: boolean }> {
+    const cpuFallback: TranscodeEncoder = this.libx265Supported ? 'libx265' : 'libx264';
+
+    if (this.hevcNvencSupported) {
+      return cudaDecodeEligible
+        ? [
+            { encoder: 'hevc_nvenc', useCudaDecode: true },
+            { encoder: 'hevc_nvenc', useCudaDecode: false },
+            { encoder: cpuFallback, useCudaDecode: false },
+          ]
+        : [
+            { encoder: 'hevc_nvenc', useCudaDecode: false },
+            { encoder: cpuFallback, useCudaDecode: false },
+          ];
+    }
+
+    if (this.h264NvencSupported || this.nvencSupported) {
+      return cudaDecodeEligible
+        ? [
+            { encoder: 'h264_nvenc', useCudaDecode: true },
+            { encoder: 'h264_nvenc', useCudaDecode: false },
+            { encoder: cpuFallback, useCudaDecode: false },
+          ]
+        : [
+            { encoder: 'h264_nvenc', useCudaDecode: false },
+            { encoder: cpuFallback, useCudaDecode: false },
+          ];
+    }
+
+    return [{ encoder: cpuFallback, useCudaDecode: false }];
+  }
+
   buildFfmpegArgs(
     job: Pick<InternalJob, 'profile' | 'sourcePath' | 'tempPath'>,
     probe: ProbeOutput,
-    useNvenc: boolean,
+    encoder: TranscodeEncoder,
     useCudaDecode = false,
   ): string[] {
-    const is1080 = job.profile === '1080p';
-    const maxHeight = is1080 ? 1080 : 720;
-    const targetBitrate = is1080 ? '4500k' : '2200k';
-    const maxRate = is1080 ? '6000k' : '3000k';
-    const bufSize = is1080 ? '9000k' : '4500k';
-    const cudaPipeline = useNvenc && useCudaDecode;
+    const cfg = PROFILE_CONFIG[job.profile];
+    const isNvenc = encoder === 'hevc_nvenc' || encoder === 'h264_nvenc';
+    const cudaPipeline = isNvenc && useCudaDecode;
 
     const args: string[] = [
       '-y',
@@ -513,27 +604,67 @@ export class TranscoderManager {
       args.push('-map', '0:t?', '-c:t', 'copy');
     }
 
-    // Video encoding: CUDA NVDEC + scale_cuda + NVENC for h264/hevc/vp9, CPU decode + NVENC for AV1/fallback, or libx264
-    if (useNvenc) {
+    const scaleFilter = cudaPipeline
+      ? `scale_cuda=-2:'min(${cfg.maxHeight},ih)':format=nv12`
+      : `scale=-2:'min(${cfg.maxHeight},ih)',format=yuv420p`;
+
+    // Video encoding: pure CQ VBR (-b:v 0) with NVENC (no -bf > 0 for Volta GTX 1650 HEVC compatibility)
+    if (encoder === 'hevc_nvenc') {
+      args.push(
+        '-c:v',
+        'hevc_nvenc',
+        '-preset',
+        'p6',
+        '-rc',
+        'vbr',
+        '-b:v',
+        '0',
+        '-cq',
+        cfg.hevcNvencCq,
+        '-maxrate',
+        cfg.maxRate,
+        '-bufsize',
+        cfg.bufSize,
+        '-spatial-aq',
+        '1',
+        '-vf',
+        scaleFilter,
+      );
+    } else if (encoder === 'h264_nvenc') {
       args.push(
         '-c:v',
         'h264_nvenc',
         '-preset',
-        'p4',
+        'p6',
         '-rc',
         'vbr',
-        '-cq',
-        is1080 ? '23' : '24',
         '-b:v',
-        targetBitrate,
+        '0',
+        '-cq',
+        cfg.h264NvencCq,
         '-maxrate',
-        maxRate,
+        cfg.maxRate,
         '-bufsize',
-        bufSize,
+        cfg.bufSize,
+        '-spatial-aq',
+        '1',
         '-vf',
-        cudaPipeline
-          ? `scale_cuda=-2:'min(${maxHeight},ih)':format=nv12`
-          : `scale=-2:'min(${maxHeight},ih)',format=yuv420p`,
+        scaleFilter,
+      );
+    } else if (encoder === 'libx265') {
+      args.push(
+        '-c:v',
+        'libx265',
+        '-preset',
+        'fast',
+        '-crf',
+        cfg.libx265Crf,
+        '-maxrate',
+        cfg.maxRate,
+        '-bufsize',
+        cfg.bufSize,
+        '-vf',
+        scaleFilter,
       );
     } else {
       args.push(
@@ -542,18 +673,29 @@ export class TranscoderManager {
         '-preset',
         'veryfast',
         '-crf',
-        is1080 ? '22' : '23',
+        cfg.libx264Crf,
         '-maxrate',
-        maxRate,
+        cfg.maxRate,
         '-bufsize',
-        bufSize,
+        cfg.bufSize,
         '-vf',
-        `scale=-2:'min(${maxHeight},ih)',format=yuv420p`,
+        scaleFilter,
       );
     }
 
-    // Keep all audio tracks untouched
-    args.push('-c:a', 'copy', ...subCodecArgs, '-f', 'matroska', job.tempPath);
+    // Re-encode all mapped audio tracks to compact stereo Opus (preserving track order for SyncPlay)
+    args.push(
+      '-c:a',
+      'libopus',
+      '-ac',
+      '2',
+      '-b:a',
+      cfg.audioBitrate,
+      ...subCodecArgs,
+      '-f',
+      'matroska',
+      job.tempPath,
+    );
     return args;
   }
 
@@ -571,29 +713,17 @@ export class TranscoderManager {
     const sourceFps = parseFrameRate(videoStream?.avg_frame_rate);
     const cudaDecodeEligible = canUseCudaDecode(videoStream);
 
-    const attempts: Array<{ useNvenc: boolean; useCudaDecode: boolean; label: 'h264_nvenc' | 'libx264' }> =
-      this.nvencSupported
-        ? cudaDecodeEligible
-          ? [
-              { useNvenc: true, useCudaDecode: true, label: 'h264_nvenc' },
-              { useNvenc: true, useCudaDecode: false, label: 'h264_nvenc' },
-              { useNvenc: false, useCudaDecode: false, label: 'libx264' },
-            ]
-          : [
-              { useNvenc: true, useCudaDecode: false, label: 'h264_nvenc' },
-              { useNvenc: false, useCudaDecode: false, label: 'libx264' },
-            ]
-        : [{ useNvenc: false, useCudaDecode: false, label: 'libx264' }];
+    const attempts = this.getEncoderAttempts(cudaDecodeEligible);
 
     let lastError = 'Transcode failed';
 
     for (const attempt of attempts) {
       if (job.cancelled) return;
-      job.encoder = attempt.label;
+      job.encoder = attempt.encoder;
       job.progress = 0;
       job.updatedAt = Date.now();
 
-      const args = this.buildFfmpegArgs(job, probe, attempt.useNvenc, attempt.useCudaDecode);
+      const args = this.buildFfmpegArgs(job, probe, attempt.encoder, attempt.useCudaDecode);
       const result = await this.spawnFfmpeg(job, args, sourceFps);
 
       if (job.cancelled) return;

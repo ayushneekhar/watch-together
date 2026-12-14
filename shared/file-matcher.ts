@@ -20,6 +20,7 @@ const NOISE_TOKENS = new Set([
   '2160p',
   '1080p',
   '720p',
+  '540p',
   '576p',
   '480p',
   '4k',
@@ -170,7 +171,7 @@ export function parseVideoFilename(filePath: string): ParsedVideoFilename {
     working = working.slice(0, seIdx);
   }
 
-  const resIdx = working.search(/(?:^|[^a-z0-9])(2160p|1080p|720p|480p|bluray|web[\s._-]?dl|webrip|bdrip|hdtv|x264|x265|hevc|av1)(?:[^a-z0-9]|$)/i);
+  const resIdx = working.search(/(?:^|[^a-z0-9])(2160p|1080p|720p|540p|480p|bluray|web[\s._-]?dl|webrip|bdrip|hdtv|x264|x265|hevc|av1)(?:[^a-z0-9]|$)/i);
   if (resIdx > 0) {
     working = working.slice(0, resIdx);
   }

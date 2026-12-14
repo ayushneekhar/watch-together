@@ -117,8 +117,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         <div>
           <label className="mb-1.5 block text-xs text-[#9A9A9A]">Default Download Quality</label>
-          <div className="grid grid-cols-3 gap-2">
-            {(['1080p', '720p', 'original'] as QualityProfile[]).map((q) => (
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            {(['1080p', '720p', '540p', 'original'] as QualityProfile[]).map((q) => (
               <button
                 key={q}
                 type="button"
@@ -129,7 +129,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     : 'border-[#242424] bg-black text-[#9A9A9A] hover:text-[#F5F5F5]'
                 }`}
               >
-                {q === '1080p' ? '1080p Smaller' : q === '720p' ? '720p Compact' : 'Original'}
+                {q === '1080p'
+                  ? '1080p Smaller'
+                  : q === '720p'
+                    ? '720p Compact'
+                    : q === '540p'
+                      ? '540p Data Saver'
+                      : 'Original'}
               </button>
             ))}
           </div>

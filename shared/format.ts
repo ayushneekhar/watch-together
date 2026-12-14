@@ -24,8 +24,8 @@ export function estimateQualitySizeBytes(
     return originalSizeBytes && originalSizeBytes > 0 ? originalSizeBytes : null;
   }
   const durationSec = runtimeTicks / 10_000_000;
-  // ~5.0 Mbps total for 1080p (4.5M video + audio copy), ~2.6 Mbps total for 720p (2.2M video + audio copy)
-  const targetMbps = quality === '1080p' ? 5.0 : 2.6;
+  // HEVC CQ VBR + stereo Opus audio averages: ~2.2 Mbps (1080p), ~1.1 Mbps (720p), ~0.7 Mbps (540p)
+  const targetMbps = quality === '1080p' ? 2.2 : quality === '720p' ? 1.1 : 0.7;
   const estimated = Math.round((durationSec * targetMbps * 1_000_000) / 8);
   if (originalSizeBytes && originalSizeBytes > 0) {
     return Math.min(estimated, originalSizeBytes);

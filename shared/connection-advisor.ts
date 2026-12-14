@@ -51,7 +51,8 @@ export function evaluatePlaybackRecommendation(params: {
     };
   }
 
-  const suggestedQuality: QualityProfile = roundedMbps < 8 ? '720p' : '1080p';
+  const suggestedQuality: QualityProfile =
+    roundedMbps < 3 ? '540p' : roundedMbps < 8 ? '720p' : '1080p';
   return {
     measuredMbps: roundedMbps,
     itemBitrateMbps,

@@ -14,6 +14,16 @@ describe('evaluatePlaybackRecommendation', () => {
     expect(advice.measuredMbps).toBe(185);
   });
 
+  it('recommends downloading 540p on very slow 2 Mbps connection', () => {
+    const advice = evaluatePlaybackRecommendation({
+      measuredMbps: 2.1,
+      fileSizeBytes: 4 * 1024 * 1024 * 1024,
+      runtimeTicks: 7200 * TICKS_PER_SECOND,
+    });
+    expect(advice.recommendation).toBe('download');
+    expect(advice.suggestedQuality).toBe('540p');
+  });
+
   it('recommends downloading 720p on slow 5 Mbps hostel Wi-Fi', () => {
     const advice = evaluatePlaybackRecommendation({
       measuredMbps: 5.4,

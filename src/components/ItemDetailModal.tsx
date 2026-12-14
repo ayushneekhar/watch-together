@@ -31,8 +31,9 @@ interface ItemDetailModalProps {
 }
 
 const QUALITY_OPTIONS: Array<{ value: QualityProfile; label: string; hint: string }> = [
-  { value: '1080p', label: '1080p Smaller', hint: '~4–6 Mbps · fast on hostel Wi-Fi' },
-  { value: '720p', label: '720p Compact', hint: '~2–3 Mbps · smallest file' },
+  { value: '1080p', label: '1080p Smaller', hint: '~2 Mbps HEVC · crisp & compact' },
+  { value: '720p', label: '720p Compact', hint: '~1 Mbps HEVC · fast on hostel Wi-Fi' },
+  { value: '540p', label: '540p Data Saver', hint: '~0.7 Mbps HEVC · smallest file' },
   { value: 'original', label: 'Original', hint: 'Full Jellyfin source file' },
 ];
 
@@ -202,7 +203,7 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                 <div className="mb-2 text-[11px] font-medium uppercase tracking-wider text-[#888888]">
                   Download Quality
                 </div>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   {QUALITY_OPTIONS.map((opt) => {
                     const selected = quality === opt.value;
                     const estBytes = estimateQualitySizeBytes(

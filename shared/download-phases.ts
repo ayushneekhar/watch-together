@@ -5,7 +5,7 @@ import type { DownloadEntry, DownloadStatus } from './types';
 export interface TranscodeJobSnapshot {
   id: string;
   itemId: string;
-  profile: '1080p' | '720p';
+  profile: '1080p' | '720p' | '540p';
   /** `transcoding` is the pre-0.3.2 name for `encoding`. */
   status: 'queued' | 'encoding' | 'transcoding' | 'uploading' | 'ready' | 'error' | 'cancelled';
   progress: number; // 0..1

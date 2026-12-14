@@ -143,7 +143,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ initialSettings, onSuccess
                 </div>
                 <div>
                   <label className="mb-1 block text-[11px] text-[#9A9A9A]">
-                    Companion Transcoder (1080p / 720p)
+                    Companion Transcoder (1080p / 720p / 540p)
                   </label>
                   <input
                     type="url"

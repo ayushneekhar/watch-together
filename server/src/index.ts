@@ -107,6 +107,7 @@ export function createTranscoderServer(opts?: {
         sendJson(res, 200, {
           ok: true,
           nvenc: transcoder.nvencSupported,
+          hevcNvenc: transcoder.hevcNvencSupported,
           driveEnabled: transcoder.driveEnabled,
           cacheBytes: cache.totalBytes(),
           maxCacheBytes: cache.maxBytes,
@@ -160,9 +161,12 @@ export function createTranscoderServer(opts?: {
         }
         const body = await readJsonBody(req);
         const itemId = typeof body.itemId === 'string' ? body.itemId.trim() : '';
-        const profile = body.profile === '1080p' || body.profile === '720p' ? (body.profile as TranscodeProfile) : null;
+        const profile =
+          body.profile === '1080p' || body.profile === '720p' || body.profile === '540p'
+            ? (body.profile as TranscodeProfile)
+            : null;
         if (!itemId || !profile) {
-          sendJson(res, 400, { error: 'itemId and profile (1080p|720p) are required' });
+          sendJson(res, 400, { error: 'itemId and profile (1080p|720p|540p) are required' });
           return;
         }
         const item = await auth.resolveItem(token, user.userId, itemId);
@@ -281,7 +285,7 @@ if (require.main === module) {
   void transcoder.detectNvenc().then((nvenc) => {
     server.listen(PORT, HOST, () => {
       console.log(
-        `[watch-together-transcoder] listening on http://${HOST}:${PORT} (nvenc=${nvenc}, drive=${DRIVE_REMOTE || 'disabled'}, jellyfin=${JELLYFIN_URL}, cacheDir=${CACHE_DIR})`,
+        `[watch-together-transcoder] listening on http://${HOST}:${PORT} (nvenc=${nvenc}, hevcNvenc=${transcoder.hevcNvencSupported}, h264Nvenc=${transcoder.h264NvencSupported}, libx265=${transcoder.libx265Supported}, drive=${DRIVE_REMOTE || 'disabled'}, jellyfin=${JELLYFIN_URL}, cacheDir=${CACHE_DIR})`,
       );
     });
   });

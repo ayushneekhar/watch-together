@@ -1,10 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-export type TranscodeProfile = '1080p' | '720p';
+export type TranscodeProfile = '1080p' | '720p' | '540p';
+
+export const TRANSCODE_CACHE_VERSION = 'hevc-v1';
+
+export function buildTranscodeCacheKey(itemId: string, profile: TranscodeProfile): string {
+  return `${itemId}:${profile}:${TRANSCODE_CACHE_VERSION}`;
+}
 
 export interface CacheEntry {
-  key: string; // `${itemId}:${profile}`
+  key: string; // `${itemId}:${profile}:${TRANSCODE_CACHE_VERSION}`
   jobId: string;
   itemId: string;
   profile: TranscodeProfile;

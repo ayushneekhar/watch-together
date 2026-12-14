@@ -79,8 +79,8 @@ export const MissingDownloadModal: React.FC<MissingDownloadModalProps> = ({
           {advice?.reason || description}
         </p>
 
-        <div className="mt-4 grid grid-cols-3 gap-2">
-          {(['720p', '1080p', 'original'] as QualityProfile[]).map((q) => {
+        <div className="mt-4 grid grid-cols-2 gap-2">
+          {(['540p', '720p', '1080p', 'original'] as QualityProfile[]).map((q) => {
             const est = estimateQualitySizeBytes(q, item.runtimeTicks, item.fileSizeBytes);
             return (
               <button
@@ -93,15 +93,17 @@ export const MissingDownloadModal: React.FC<MissingDownloadModalProps> = ({
                     : 'border-[#242424] bg-black text-[#9A9A9A]'
                 }`}
               >
-                <div>{q === '720p' ? '720p' : q === '1080p' ? '1080p' : 'Original'}</div>
+                <div>{q === 'original' ? 'Original' : q}</div>
                 <div className="mt-0.5 text-[10px] tabular-nums opacity-80">
                   {est
                     ? `${q === 'original' ? '' : '~'}${formatBytes(est)}`
-                    : q === '720p'
-                      ? '~2.5 Mbps'
-                      : q === '1080p'
-                        ? '~5 Mbps'
-                        : 'Source'}
+                    : q === '540p'
+                      ? '~0.7 Mbps'
+                      : q === '720p'
+                        ? '~1.1 Mbps'
+                        : q === '1080p'
+                          ? '~2.2 Mbps'
+                          : 'Source'}
                 </div>
               </button>
             );

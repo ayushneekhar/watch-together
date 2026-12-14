@@ -7,7 +7,7 @@ export const DEFAULT_JELLYFIN_URL = 'https://ayushlive-hp-pavilion.tail65e4a4.ts
 export const DEFAULT_SEERR_URL = 'https://ayushlive-hp-pavilion.tail65e4a4.ts.net:5055';
 export const DEFAULT_TRANSCODER_URL = 'https://ayushlive-hp-pavilion.tail65e4a4.ts.net:8925';
 
-export type QualityProfile = 'original' | '1080p' | '720p';
+export type QualityProfile = 'original' | '1080p' | '720p' | '540p';
 
 export interface ServerConfig {
   jellyfinUrl: string;
