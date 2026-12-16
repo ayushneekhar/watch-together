@@ -5,6 +5,7 @@ import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import {
   normalizeVoiceDeviceName,
   normalizeVoiceRoomId,
+  resolveVoiceReaction,
   type VoiceIceCandidatePayload,
   type VoicePeerInfo,
   type VoiceServerMessage,
@@ -15,6 +16,8 @@ import type { AuthenticatedUser, JellyfinAuthValidator } from './auth';
 const MAX_SIGNAL_MESSAGE_BYTES = 128 * 1024;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 45_000;
+const REACTION_RATE_WINDOW_MS = 3_000;
+const REACTION_RATE_MAX = 8;
 
 export type VoiceAuthProvider = Pick<JellyfinAuthValidator, 'extractToken' | 'validateToken'>;
 
@@ -29,6 +32,7 @@ interface ConnectedVoicePeer {
   roomId: string;
   info: VoicePeerInfo;
   lastPongAt: number;
+  reactionTimestamps: number[];
   cleanedUp: boolean;
 }
 
@@ -199,6 +203,7 @@ export class VoiceSignalingServer {
       roomId,
       info,
       lastPongAt: Date.now(),
+      reactionTimestamps: [],
       cleanedUp: false,
     };
 
@@ -296,6 +301,44 @@ export class VoiceSignalingServer {
         peerId: peer.info.peerId,
         muted: peer.info.muted,
         speaking: peer.info.speaking,
+      });
+      return;
+    }
+
+    if (msgType === 'reaction') {
+      const resolved = resolveVoiceReaction({
+        reactionId: msg.reactionId,
+        emoji: msg.emoji,
+      });
+      if (!resolved) {
+        this.sendJson(peer.ws, {
+          type: 'error',
+          message: 'reaction message requires a valid reactionId or emoji',
+        });
+        return;
+      }
+
+      const now = Date.now();
+      peer.reactionTimestamps = peer.reactionTimestamps.filter(
+        (ts) => now - ts < REACTION_RATE_WINDOW_MS,
+      );
+      if (peer.reactionTimestamps.length >= REACTION_RATE_MAX) {
+        this.sendJson(peer.ws, {
+          type: 'error',
+          message: 'Reaction rate limit exceeded',
+        });
+        return;
+      }
+      peer.reactionTimestamps.push(now);
+
+      this.broadcastToOthers(peer.roomId, peer.info.peerId, {
+        type: 'reaction',
+        peerId: peer.info.peerId,
+        userId: peer.info.userId,
+        userName: peer.info.userName,
+        ...(resolved.reactionId ? { reactionId: resolved.reactionId } : {}),
+        emoji: resolved.emoji,
+        sentAt: new Date(now).toISOString(),
       });
       return;
     }

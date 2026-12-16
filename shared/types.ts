@@ -1,3 +1,9 @@
+import type {
+  MpvHudAction,
+  MpvHudReaction,
+  MpvHudToast,
+  MpvHudVoiceState,
+} from './mpv-hud';
 import type { VoiceConnectionConfig } from './voice';
 
 export const TICKS_PER_SECOND = 10_000_000;
@@ -39,6 +45,7 @@ export interface AppSettings {
   smartDownloadsKeepNext: number;
   smartDownloadsAutoDeleteDays: number;
   autoConnectTailscale: boolean;
+  voiceAutoDuck: boolean;
 }
 
 export interface MediaStreamInfo {
@@ -215,6 +222,7 @@ export interface PlayerState {
   tracks: MpvTrack[];
   activeAudioId: number | null;
   activeSubId: number | null;
+  volume?: number;
   mpvAvailable: boolean;
   mpvPath: string | null;
 }
@@ -491,6 +499,11 @@ export interface WatchTogetherApi {
   };
   voice: {
     getConfig: () => Promise<VoiceConnectionConfig>;
+    syncHudState: (state: MpvHudVoiceState) => Promise<void>;
+    pushHudToast: (toast: MpvHudToast) => Promise<void>;
+    pushHudReaction: (reaction: MpvHudReaction) => Promise<void>;
+    reportPartnerAudio: (sample: { rms: number; speaking: boolean }) => Promise<void>;
+    onHudAction: (cb: (action: MpvHudAction) => void) => () => void;
   };
   tailscale: {
     getStatus: () => Promise<TailscaleStatus>;

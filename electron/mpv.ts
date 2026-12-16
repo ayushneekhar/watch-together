@@ -4,6 +4,15 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import {
+  buildMpvHudReactionCommand,
+  buildMpvHudStateCommand,
+  buildMpvHudToastCommand,
+  parseMpvHudClientMessage,
+  type MpvHudReaction,
+  type MpvHudToast,
+  type MpvHudVoiceState,
+} from '../shared/mpv-hud';
 import type { MpvTrack, PlayerState } from '../shared/types';
 
 interface MpvIpcMessage {
@@ -11,6 +20,7 @@ interface MpvIpcMessage {
   id?: number;
   name?: string;
   data?: unknown;
+  args?: unknown;
   request_id?: number;
   error?: string;
 }
@@ -118,6 +128,32 @@ export function locateMpvBinary(resourcesPath?: string): string | null {
   return null;
 }
 
+export function locateHudScript(
+  resourcesPath?: string,
+  exists: (p: string) => boolean = fs.existsSync,
+): string | null {
+  const candidates: string[] = [];
+
+  if (process.env.WT_MPV_HUD_SCRIPT) {
+    candidates.push(process.env.WT_MPV_HUD_SCRIPT);
+  }
+  if (resourcesPath) {
+    candidates.push(path.join(resourcesPath, 'mpv-scripts', 'watch-together-hud.lua'));
+  }
+  candidates.push(
+    path.join(__dirname, '..', '..', 'resources', 'scripts', 'watch-together-hud.lua'),
+    path.join(__dirname, '..', 'resources', 'scripts', 'watch-together-hud.lua'),
+    path.join(process.cwd(), 'resources', 'scripts', 'watch-together-hud.lua'),
+  );
+
+  for (const c of candidates) {
+    if (c && exists(c)) {
+      return path.resolve(c);
+    }
+  }
+  return null;
+}
+
 export class MpvController extends EventEmitter {
   private proc: ChildProcess | null = null;
   private socket: net.Socket | null = null;
@@ -159,6 +195,7 @@ export class MpvController extends EventEmitter {
       tracks: [],
       activeAudioId: null,
       activeSubId: null,
+      volume: 100,
       mpvAvailable: Boolean(this.mpvPath),
       mpvPath: this.mpvPath,
     };
@@ -232,6 +269,10 @@ export class MpvController extends EventEmitter {
     }
     for (const sub of dedupeExternalSubtitlePaths(opts.externalSubtitles || [])) {
       args.push(`--sub-file=${sub}`);
+    }
+    const hudScript = locateHudScript(this.resourcesPath);
+    if (hudScript) {
+      args.push(`--script=${hudScript}`);
     }
     args.push(opts.source);
 
@@ -383,6 +424,40 @@ export class MpvController extends EventEmitter {
     }
   }
 
+  async setVolume(volume: number): Promise<void> {
+    if (!this.socket || this.socket.destroyed || !Number.isFinite(volume)) return;
+    const clamped = Math.max(0, Math.min(130, Math.round(volume * 10) / 10));
+    await this.sendCommand(['set_property', 'volume', clamped]);
+    this.state.volume = clamped;
+  }
+
+  async sendHudVoiceState(state: MpvHudVoiceState): Promise<void> {
+    if (!this.socket || this.socket.destroyed) return;
+    try {
+      await this.sendCommand(buildMpvHudStateCommand(state));
+    } catch {
+      // ignore transient HUD errors
+    }
+  }
+
+  async sendHudToast(toast: MpvHudToast): Promise<void> {
+    if (!this.socket || this.socket.destroyed) return;
+    try {
+      await this.sendCommand(buildMpvHudToastCommand(toast));
+    } catch {
+      // ignore transient HUD errors
+    }
+  }
+
+  async sendHudReaction(reaction: MpvHudReaction): Promise<void> {
+    if (!this.socket || this.socket.destroyed) return;
+    try {
+      await this.sendCommand(buildMpvHudReactionCommand(reaction));
+    } catch {
+      // ignore transient HUD errors
+    }
+  }
+
   async stop(): Promise<void> {
     if (this.socket) {
       try {
@@ -469,6 +544,7 @@ export class MpvController extends EventEmitter {
       'paused-for-cache',
       'seeking',
       'eof-reached',
+      'volume',
     ];
     for (let i = 0; i < props.length; i++) {
       await this.sendCommand(['observe_property', i + 1, props[i]]);
@@ -551,6 +627,11 @@ export class MpvController extends EventEmitter {
         }, 120);
       } else if (msg.event === 'property-change') {
         this.handlePropertyChange(msg.name || '', msg.data);
+      } else if (msg.event === 'client-message') {
+        const action = parseMpvHudClientMessage(msg.args);
+        if (action) {
+          this.emit('hud-action', action);
+        }
       }
     }
   }
@@ -623,6 +704,9 @@ export class MpvController extends EventEmitter {
       if (prev !== this.state.activeSubId) {
         this.emit('sub-track-changed', this.state.activeSubId);
       }
+    } else if (name === 'volume' && typeof data === 'number' && Number.isFinite(data)) {
+      this.state.volume = data;
+      this.emit('volume-changed', data);
     }
   }
 

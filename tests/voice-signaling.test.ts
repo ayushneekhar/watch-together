@@ -439,4 +439,71 @@ describe('VoiceSignalingServer & /api/voice endpoints', () => {
 
     expect(voice.getRoomsSnapshot()).toEqual({});
   });
+
+  it('broadcasts emoji reactions within the same room, validates payloads, and enforces rate limits', async () => {
+    const h = await startHarness();
+
+    const ayush = await openVoiceSocket(
+      `${h.baseWsUrl}/api/voice/ws?roomId=react-room&token=tok-ayush&deviceName=Mac`,
+    );
+    const amrita = await openVoiceSocket(
+      `${h.baseWsUrl}/api/voice/ws?roomId=react-room&token=tok-amrita&deviceName=Win`,
+    );
+    const outsider = await openVoiceSocket(
+      `${h.baseWsUrl}/api/voice/ws?roomId=other-react-room&token=tok-guest&deviceName=Other`,
+    );
+
+    // Drain peer-joined on ayush
+    await ayush.q.next((m) => m.type === 'peer-joined');
+
+    // Preset reaction broadcast from Amrita -> Ayush (same room)
+    amrita.q.send({ type: 'reaction', reactionId: 'laugh', emoji: '😂' });
+    const received = (await ayush.q.next((m) => m.type === 'reaction')) as Extract<
+      VoiceServerMessage,
+      { type: 'reaction' }
+    >;
+    expect(received.peerId).toBe(amrita.welcome.peerId);
+    expect(received.userId).toBe('user-amrita');
+    expect(received.userName).toBe('Amrita');
+    expect(received.reactionId).toBe('laugh');
+    expect(received.emoji).toBe('😂');
+    expect(typeof received.sentAt).toBe('string');
+
+    // reactionId-only message resolves canonical emoji
+    ayush.q.send({ type: 'reaction', reactionId: 'fire' });
+    const receivedFire = (await amrita.q.next((m) => m.type === 'reaction')) as Extract<
+      VoiceServerMessage,
+      { type: 'reaction' }
+    >;
+    expect(receivedFire.reactionId).toBe('fire');
+    expect(receivedFire.emoji).toBe('🔥');
+    expect(receivedFire.userName).toBe('Ayush');
+
+    // Outsider in another room must NOT receive any reaction (verify via ping round-trip)
+    outsider.q.send({ type: 'ping' });
+    const outsiderMsg = await outsider.q.next();
+    expect(outsiderMsg).toEqual({ type: 'pong' });
+
+    // Invalid reaction payload -> error message
+    ayush.q.send({ type: 'reaction', emoji: '' });
+    const invalidErr = (await ayush.q.next((m) => m.type === 'error')) as Extract<
+      VoiceServerMessage,
+      { type: 'error' }
+    >;
+    expect(invalidErr.message).toMatch(/reaction/i);
+
+    // Rate-limit protection (more than 8 reactions in 3s returns rate limit error)
+    for (let i = 0; i < 8; i++) {
+      ayush.q.send({ type: 'reaction', reactionId: 'clap', emoji: '👏' });
+    }
+    const rateErr = (await ayush.q.next((m) => m.type === 'error')) as Extract<
+      VoiceServerMessage,
+      { type: 'error' }
+    >;
+    expect(rateErr.message).toMatch(/rate limit/i);
+
+    await ayush.q.close();
+    await amrita.q.close();
+    await outsider.q.close();
+  });
 });

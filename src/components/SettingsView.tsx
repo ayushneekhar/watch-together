@@ -7,6 +7,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { formatBytes } from '../../shared/format';
+import { formatMpvHudShortcutLegend } from '../../shared/mpv-hud';
 import type {
   AppSettings,
   AuthSession,
@@ -187,6 +188,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             className="h-4 w-4 accent-[#3DDC97]"
           />
         </label>
+
+        <div className="rounded-lg border border-[#242424] bg-black px-3.5 py-3">
+          <label className="flex cursor-pointer items-center justify-between gap-4">
+            <div>
+              <div className="text-xs font-medium text-[#F5F5F5]">
+                Auto-duck movie while speaking
+              </div>
+              <div className="text-[11px] text-[#777777]">
+                Smoothly lowers mpv movie volume (~33%) while your partner speaks in voice chat and restores it automatically
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.voiceAutoDuck}
+              onChange={(e) => void updatePatch({ voiceAutoDuck: e.target.checked })}
+              className="h-4 w-4 shrink-0 accent-[#3DDC97]"
+            />
+          </label>
+          <div className="mt-2 border-t border-[#1C1C1C] pt-2 text-[11px] text-[#777777]">
+            <span className="font-medium text-[#A8A8A8]">Fullscreen mpv shortcuts:</span>{' '}
+            {formatMpvHudShortcutLegend(window.watchTogether.platform)}
+          </div>
+        </div>
 
         {/* Smart Downloads */}
         <div className="rounded-lg border border-[#242424] bg-black px-3.5 py-3">

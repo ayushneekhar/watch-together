@@ -4,6 +4,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isJellyfinAuthError, resolveStartupSession } from '../shared/offline-mode';
+import type {
+  MpvHudAction,
+  MpvHudReaction,
+  MpvHudToast,
+  MpvHudVoiceState,
+} from '../shared/mpv-hud';
 import { normalizeVoiceDeviceName, type VoiceConnectionConfig } from '../shared/voice';
 import type {
   AppSettings,
@@ -21,6 +27,7 @@ import { SeerrClient } from './seerr';
 import { AppStorage } from './storage';
 import { SyncPlayManager } from './syncplay';
 import { isAllowedTailscaleAuthUrl, TailscaleService } from './tailscale';
+import { VoiceCompanionController } from './voice-companion';
 
 let mainWindow: BrowserWindow | null = null;
 let storage: AppStorage;
@@ -30,6 +37,7 @@ let downloads: DownloadManager;
 let mpv: MpvController;
 let syncPlay: SyncPlayManager;
 let tailscale: TailscaleService;
+let voiceCompanion: VoiceCompanionController;
 
 let currentSession: AuthSession | null = null;
 let updateState: UpdateState = { status: 'idle' };
@@ -400,6 +408,9 @@ function registerIpcHandlers(): void {
     if (patch.seerrUrl) {
       seerr.configure({ baseUrl: next.seerrUrl, sessionCookie: seerr.getSessionCookie() });
     }
+    if (patch.voiceAutoDuck !== undefined) {
+      voiceCompanion.setAutoDuckEnabled(next.voiceAutoDuck);
+    }
     if (
       currentSession &&
       !currentSession.offline &&
@@ -621,7 +632,7 @@ function registerIpcHandlers(): void {
     }
   });
 
-  // Voice Chat
+  // Voice Chat & In-MPV Companion HUD / Auto-Ducking
   ipcMain.handle('voice:getConfig', (): VoiceConnectionConfig => {
     const settings = storage.getSettings();
     const secrets = storage.getSecrets();
@@ -636,6 +647,21 @@ function registerIpcHandlers(): void {
       deviceName,
     };
   });
+  ipcMain.handle('voice:syncHudState', (_evt, state: MpvHudVoiceState) => {
+    voiceCompanion.syncHudState(state);
+  });
+  ipcMain.handle('voice:pushHudToast', (_evt, toast: MpvHudToast) => {
+    voiceCompanion.pushHudToast(toast);
+  });
+  ipcMain.handle('voice:pushHudReaction', (_evt, reaction: MpvHudReaction) => {
+    voiceCompanion.pushHudReaction(reaction);
+  });
+  ipcMain.handle(
+    'voice:reportPartnerAudio',
+    (_evt, sample: { rms: number; speaking: boolean }) => {
+      voiceCompanion.reportPartnerAudio(sample);
+    },
+  );
 
   // Tailscale
   ipcMain.handle('tailscale:getStatus', () => tailscale.getStatus());
@@ -712,6 +738,9 @@ if (!gotLock) {
     seerr = new SeerrClient();
     downloads = new DownloadManager(storage, jellyfin);
     mpv = new MpvController(process.resourcesPath);
+    voiceCompanion = new VoiceCompanionController(mpv, {
+      autoDuckEnabled: storage.getSettings().voiceAutoDuck,
+    });
     syncPlay = new SyncPlayManager(jellyfin, mpv, downloads, storage);
     tailscale = new TailscaleService();
 
@@ -723,6 +752,9 @@ if (!gotLock) {
     });
     syncPlay.on('state', (state: SyncPlayState) => {
       sendToRenderer('syncPlay:state', state);
+    });
+    voiceCompanion.on('hotkey-action', (action: MpvHudAction) => {
+      sendToRenderer('voice:hudAction', action);
     });
 
     registerIpcHandlers();
@@ -755,6 +787,7 @@ if (!gotLock) {
     e.preventDefault();
     stopOfflineReconnectTimer();
     stopSmartDownloadsTimer();
+    voiceCompanion?.dispose();
     downloads?.shutdown();
     void (syncPlay ? syncPlay.stop() : Promise.resolve()).finally(() => {
       app.exit(0);

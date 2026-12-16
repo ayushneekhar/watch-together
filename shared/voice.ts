@@ -1,12 +1,40 @@
 export const VOICE_ROOM_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 export const VOICE_DEFAULT_DEVICE_NAME = 'Watch Together';
 export const VOICE_MAX_DEVICE_NAME_LENGTH = 64;
+export const VOICE_MAX_REACTION_EMOJI_BYTES = 16;
 
 export const VOICE_ICE_SERVERS: ReadonlyArray<{ urls: string }> = [
   { urls: 'stun:stun.l.google.com:19302' },
 ];
 
 export type VoiceSignalType = 'offer' | 'answer' | 'ice-candidate';
+
+export type VoiceReactionId = 'laugh' | 'heart' | 'wow' | 'clap' | 'fire';
+
+export interface VoiceReactionPreset {
+  slot: 1 | 2 | 3 | 4 | 5;
+  id: VoiceReactionId;
+  emoji: string;
+  label: string;
+}
+
+export const VOICE_REACTIONS: ReadonlyArray<VoiceReactionPreset> = [
+  { slot: 1, id: 'laugh', emoji: '😂', label: 'Haha' },
+  { slot: 2, id: 'heart', emoji: '❤️', label: 'Love' },
+  { slot: 3, id: 'wow', emoji: '😮', label: 'Whoa' },
+  { slot: 4, id: 'clap', emoji: '👏', label: 'Nice' },
+  { slot: 5, id: 'fire', emoji: '🔥', label: 'Fire' },
+];
+
+export interface VoiceReactionEvent {
+  peerId: string;
+  userId: string;
+  userName: string;
+  reactionId?: VoiceReactionId;
+  emoji: string;
+  label: string;
+  sentAt: string;
+}
 
 export interface VoicePeerInfo {
   peerId: string;
@@ -46,6 +74,15 @@ export type VoiceServerMessage =
       speaking: boolean;
     }
   | {
+      type: 'reaction';
+      peerId: string;
+      userId: string;
+      userName: string;
+      reactionId?: VoiceReactionId;
+      emoji: string;
+      sentAt: string;
+    }
+  | {
       type: 'signal';
       fromPeerId: string;
       signalType: VoiceSignalType;
@@ -67,6 +104,11 @@ export type VoiceClientMessage =
       speaking: boolean;
     }
   | {
+      type: 'reaction';
+      reactionId?: VoiceReactionId;
+      emoji: string;
+    }
+  | {
       type: 'signal';
       toPeerId: string;
       signalType: VoiceSignalType;
@@ -85,6 +127,70 @@ export interface VoiceConnectionConfig {
   transcoderUrl: string;
   jellyfinToken: string | null;
   deviceName: string;
+}
+
+export function isVoiceReactionId(value: unknown): value is VoiceReactionId {
+  return (
+    value === 'laugh' ||
+    value === 'heart' ||
+    value === 'wow' ||
+    value === 'clap' ||
+    value === 'fire'
+  );
+}
+
+export function getVoiceReactionBySlot(slot: number): VoiceReactionPreset | null {
+  if (!Number.isInteger(slot)) return null;
+  return VOICE_REACTIONS.find((r) => r.slot === slot) ?? null;
+}
+
+export function getVoiceReactionById(id: unknown): VoiceReactionPreset | null {
+  if (!isVoiceReactionId(id)) return null;
+  return VOICE_REACTIONS.find((r) => r.id === id) ?? null;
+}
+
+export function normalizeVoiceReactionEmoji(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  // Reject control characters or newlines anywhere in raw payload so ASS / OSD / logs stay safe
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return null;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const bytes = new TextEncoder().encode(trimmed).length;
+  if (bytes > VOICE_MAX_REACTION_EMOJI_BYTES) return null;
+  return trimmed;
+}
+
+export function resolveVoiceReaction(input: {
+  reactionId?: unknown;
+  emoji?: unknown;
+}): { reactionId?: VoiceReactionId; emoji: string; label: string } | null {
+  const byId = getVoiceReactionById(input.reactionId);
+  if (byId) {
+    return {
+      reactionId: byId.id,
+      emoji: byId.emoji,
+      label: byId.label,
+    };
+  }
+  const emoji = normalizeVoiceReactionEmoji(input.emoji);
+  if (!emoji) return null;
+  const byEmoji = VOICE_REACTIONS.find(
+    (r) => r.emoji === emoji || r.emoji.replace(/\uFE0F/g, '') === emoji.replace(/\uFE0F/g, ''),
+  );
+  if (byEmoji) {
+    return {
+      reactionId: byEmoji.id,
+      emoji: byEmoji.emoji,
+      label: byEmoji.label,
+    };
+  }
+  return {
+    emoji,
+    label: '',
+  };
 }
 
 export function normalizeVoiceRoomId(raw: string | null | undefined): string | null {

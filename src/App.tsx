@@ -119,10 +119,18 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const handleSetVoiceAutoDuck = useCallback(async (enabled: boolean) => {
+    const next = await window.watchTogether.settings.update({ voiceAutoDuck: enabled });
+    setSettings(next);
+  }, []);
+
   const voice = useVoiceChat({
     syncPlay,
     offline: Boolean(session?.offline),
     authenticated: Boolean(session),
+    currentUsername: session?.username,
+    autoDuckEnabled: settings?.voiceAutoDuck ?? true,
+    onSetAutoDuckEnabled: handleSetVoiceAutoDuck,
     onToast: showToast,
   });
 

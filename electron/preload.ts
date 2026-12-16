@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
+import type { MpvHudAction } from '../shared/mpv-hud';
 import type {
   AuthSession,
   DownloadEntry,
@@ -95,6 +96,11 @@ const api: WatchTogetherApi = {
   },
   voice: {
     getConfig: () => ipcRenderer.invoke('voice:getConfig'),
+    syncHudState: (state) => ipcRenderer.invoke('voice:syncHudState', state),
+    pushHudToast: (toast) => ipcRenderer.invoke('voice:pushHudToast', toast),
+    pushHudReaction: (reaction) => ipcRenderer.invoke('voice:pushHudReaction', reaction),
+    reportPartnerAudio: (sample) => ipcRenderer.invoke('voice:reportPartnerAudio', sample),
+    onHudAction: (cb) => subscribe<MpvHudAction>('voice:hudAction', cb),
   },
   tailscale: {
     getStatus: () => ipcRenderer.invoke('tailscale:getStatus'),

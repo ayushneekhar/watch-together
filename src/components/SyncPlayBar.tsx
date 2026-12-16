@@ -17,8 +17,10 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { formatDuration } from '../../shared/format';
+import { formatMpvHudShortcutLegend } from '../../shared/mpv-hud';
 import { formatDisplayName, getRoomLocalCopyBadge } from '../../shared/syncplay-enrichment';
 import type { DownloadEntry, MpvTrack, PlayerState, SyncPlayState } from '../../shared/types';
+import { VOICE_REACTIONS } from '../../shared/voice';
 import type { VoiceController } from '../voice/useVoiceChat';
 
 interface SyncPlayBarProps {
@@ -152,6 +154,8 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
   const sinkIdSupported =
     typeof HTMLMediaElement !== 'undefined' &&
     'setSinkId' in HTMLMediaElement.prototype;
+  const shortcutLegend = formatMpvHudShortcutLegend(window.watchTogether.platform);
+  const isMac = window.watchTogether.platform === 'darwin';
 
   const roomPeerNames = Array.from(
     new Set(voice.roomPeers.map((p) => formatDisplayName(p.userName)).filter(Boolean)),
@@ -476,11 +480,24 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
                     </button>
 
                     {openPopover === 'voice' && (
-                      <div className="absolute bottom-full right-0 z-40 mb-2 w-72 rounded-xl border border-[#262626] bg-[#1F1F1F] p-4">
-                        <div className="mb-3">
+                      <div className="absolute bottom-full right-0 z-40 mb-2 w-80 rounded-xl border border-[#262626] bg-[#1F1F1F] p-4">
+                        <div className="mb-3 flex items-center justify-between">
                           <span className="text-xs font-semibold text-[#F5F5F5]">
                             Voice settings
                           </span>
+                          <div className="flex items-center gap-1">
+                            {VOICE_REACTIONS.map((reaction) => (
+                              <button
+                                key={reaction.id}
+                                type="button"
+                                onClick={() => voice.sendReaction(reaction.id)}
+                                className="flex h-6 w-6 items-center justify-center rounded-md text-xs transition-colors hover:bg-[#2A2A2A]"
+                                title={`${reaction.label} (${isMac ? `⌥${reaction.slot}` : `Alt+${reaction.slot}`})`}
+                              >
+                                {reaction.emoji}
+                              </button>
+                            ))}
+                          </div>
                         </div>
 
                         {/* Voice Volume 0–200% */}
@@ -521,6 +538,24 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
                             </button>
                           </div>
                         </div>
+
+                        {/* Auto-duck movie audio while partner speaks */}
+                        <label className="mb-3.5 flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-[#262626] bg-black px-2.5 py-2">
+                          <div className="min-w-0">
+                            <div className="text-[11px] font-medium text-[#F5F5F5]">
+                              Auto-duck movie while speaking
+                            </div>
+                            <div className="text-[10px] text-[#707070]">
+                              Smoothly lowers mpv volume ~33% when partner talks
+                            </div>
+                          </div>
+                          <input
+                            type="checkbox"
+                            checked={voice.autoDuckEnabled}
+                            onChange={(e) => void voice.setAutoDuckEnabled(e.target.checked)}
+                            className="h-3.5 w-3.5 shrink-0 accent-[#3DDC97]"
+                          />
+                        </label>
 
                         {/* Microphone Selector */}
                         <div className="mb-3">
@@ -564,6 +599,12 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
                               Uses system default audio output
                             </div>
                           )}
+                        </div>
+
+                        {/* Subtle 1-line in-player shortcut legend */}
+                        <div className="mt-3 border-t border-[#262626] pt-2.5 text-[10px] leading-relaxed text-[#707070]">
+                          <span className="font-medium text-[#A8A8A8]">In mpv:</span>{' '}
+                          {shortcutLegend}
                         </div>
                       </div>
                     )}

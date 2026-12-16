@@ -1,6 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  createInactiveMpvHudVoiceState,
+  MPV_HUD_VOLUME_STEP_PCT,
+  type MpvHudAction,
+  type MpvHudVoiceState,
+} from '../../shared/mpv-hud';
+import { formatDisplayName } from '../../shared/syncplay-enrichment';
 import type { SyncPlayState } from '../../shared/types';
-import type { VoicePeerInfo } from '../../shared/voice';
+import {
+  getVoiceReactionById,
+  getVoiceReactionBySlot,
+  type VoicePeerInfo,
+  type VoiceReactionId,
+} from '../../shared/voice';
 import {
   fetchVoiceRoomPeers,
   VoiceChatClient,
@@ -14,22 +26,70 @@ export interface VoiceController {
   state: VoiceClientState;
   roomPeers: VoicePeerInfo[];
   devices: AudioDeviceList;
+  autoDuckEnabled: boolean;
+  setAutoDuckEnabled: (enabled: boolean) => Promise<void>;
   joinVoice: () => Promise<void>;
   leaveVoice: () => void;
   toggleMuted: () => void;
   setVolume: (volume: number) => void;
+  sendReaction: (slotOrId: number | VoiceReactionId) => void;
   setInputDevice: (deviceId: string) => Promise<void>;
   setOutputDevice: (deviceId: string) => Promise<void>;
   refreshDevices: () => Promise<void>;
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return (
+    tag === 'INPUT' ||
+    tag === 'TEXTAREA' ||
+    tag === 'SELECT' ||
+    target.isContentEditable
+  );
+}
+
+function buildHudVoiceState(state: VoiceClientState): MpvHudVoiceState {
+  if (state.status !== 'connected') {
+    return createInactiveMpvHudVoiceState();
+  }
+  const activeSpeaker = state.peers.find((p) => !p.muted && p.speaking);
+  const connectedPeer = state.peers.find((p) => p.connectionState === 'connected');
+  const primaryPeer = activeSpeaker ?? connectedPeer ?? state.peers[0];
+
+  return {
+    active: true,
+    muted: state.muted,
+    selfSpeaking: state.speaking,
+    pttActive: state.pttActive,
+    partnerName: primaryPeer ? formatDisplayName(primaryPeer.userName) || primaryPeer.userName : null,
+    partnerConnected: state.peers.some((p) => p.connectionState === 'connected'),
+    partnerMuted: primaryPeer ? primaryPeer.muted : false,
+    partnerSpeaking: state.peers.some((p) => !p.muted && p.speaking),
+    partnerCount: state.peers.length,
+    voiceVolumePct: Math.round(state.volume * 100),
+    duckingActive: false,
+  };
 }
 
 export function useVoiceChat(opts: {
   syncPlay: SyncPlayState;
   offline: boolean;
   authenticated: boolean;
+  currentUsername?: string;
+  autoDuckEnabled: boolean;
+  onSetAutoDuckEnabled: (enabled: boolean) => Promise<void> | void;
   onToast?: (message: string) => void;
 }): VoiceController {
-  const { syncPlay, offline, authenticated, onToast } = opts;
+  const {
+    syncPlay,
+    offline,
+    authenticated,
+    currentUsername,
+    autoDuckEnabled,
+    onSetAutoDuckEnabled,
+    onToast,
+  } = opts;
   const clientRef = useRef<VoiceChatClient | null>(null);
   if (!clientRef.current) {
     clientRef.current = new VoiceChatClient();
@@ -42,9 +102,32 @@ export function useVoiceChat(opts: {
   const onToastRef = useRef(onToast);
   onToastRef.current = onToast;
 
+  const currentUsernameRef = useRef(currentUsername);
+  currentUsernameRef.current = currentUsername;
+
+  const prevStatusRef = useRef(state.status);
+  const prevPeersRef = useRef<Map<string, string>>(new Map());
+
   useEffect(() => {
     const client = clientRef.current!;
     const unsubscribe = client.subscribe(setState);
+
+    const unsubscribeReactions = client.subscribeReactions((evt) => {
+      const senderName = formatDisplayName(evt.userName) || evt.userName;
+      void window.watchTogether.voice.pushHudReaction({
+        emoji: evt.emoji,
+        label: evt.label,
+        senderName,
+        fromSelf: false,
+      });
+      onToastRef.current?.(
+        evt.label ? `${evt.emoji} ${senderName} · ${evt.label}` : `${evt.emoji} ${senderName}`,
+      );
+    });
+
+    const unsubscribePartnerAudio = client.subscribePartnerAudio((sample) => {
+      void window.watchTogether.voice.reportPartnerAudio(sample);
+    });
 
     const handleBeforeUnload = () => {
       client.leave();
@@ -54,9 +137,58 @@ export function useVoiceChat(opts: {
     return () => {
       window.removeEventListener('beforeunload', handleBeforeUnload);
       unsubscribe();
+      unsubscribeReactions();
+      unsubscribePartnerAudio();
       client.leave();
     };
   }, []);
+
+  // Push voice HUD pill state & peer join/leave toasts to mpv
+  useEffect(() => {
+    void window.watchTogether.voice.syncHudState(buildHudVoiceState(state));
+
+    const prevStatus = prevStatusRef.current;
+    prevStatusRef.current = state.status;
+
+    if (state.status !== 'connected') {
+      prevPeersRef.current = new Map();
+      return;
+    }
+
+    const nextPeers = new Map<string, string>();
+    for (const p of state.peers) {
+      nextPeers.set(p.peerId, formatDisplayName(p.userName) || p.userName);
+    }
+
+    if (prevStatus !== 'connected') {
+      const names = Array.from(new Set(nextPeers.values()));
+      void window.watchTogether.voice.pushHudToast({
+        text: names.length > 0 ? `Voice connected · ${names.join(', ')}` : 'Voice connected',
+        tone: 'accent',
+      });
+      prevPeersRef.current = nextPeers;
+      return;
+    }
+
+    const prevPeers = prevPeersRef.current;
+    for (const [peerId, name] of nextPeers.entries()) {
+      if (!prevPeers.has(peerId)) {
+        void window.watchTogether.voice.pushHudToast({
+          text: `${name} joined voice`,
+          tone: 'accent',
+        });
+      }
+    }
+    for (const [peerId, name] of prevPeers.entries()) {
+      if (!nextPeers.has(peerId)) {
+        void window.watchTogether.voice.pushHudToast({
+          text: `${name} left voice`,
+          tone: 'info',
+        });
+      }
+    }
+    prevPeersRef.current = nextPeers;
+  }, [state]);
 
   // Automatically leave voice if user leaves SyncPlay room, logs out, goes offline, or switches rooms
   useEffect(() => {
@@ -138,6 +270,171 @@ export function useVoiceChat(opts: {
     };
   }, [refreshDevices]);
 
+  const sendReaction = useCallback((slotOrId: number | VoiceReactionId) => {
+    const client = clientRef.current!;
+    const current = client.getState();
+    const preset =
+      typeof slotOrId === 'number'
+        ? getVoiceReactionBySlot(slotOrId)
+        : getVoiceReactionById(slotOrId);
+    if (!preset) return;
+
+    if (current.status !== 'connected') {
+      void window.watchTogether.voice.pushHudToast({
+        text: 'Join voice to send reactions',
+        tone: 'warn',
+      });
+      return;
+    }
+
+    client.sendReaction(preset.id);
+    const selfLabel = formatDisplayName(currentUsernameRef.current) || 'You';
+    void window.watchTogether.voice.pushHudReaction({
+      emoji: preset.emoji,
+      label: preset.label,
+      senderName: selfLabel,
+      fromSelf: true,
+    });
+  }, []);
+
+  const handleHudAction = useCallback(
+    (action: MpvHudAction) => {
+      const client = clientRef.current!;
+      const current = client.getState();
+
+      switch (action.type) {
+        case 'mic-toggle': {
+          if (current.status !== 'connected') {
+            void window.watchTogether.voice.pushHudToast({
+              text: 'Join voice chat first',
+              tone: 'warn',
+            });
+            return;
+          }
+          const nextMuted = !current.muted;
+          client.setMuted(nextMuted);
+          void window.watchTogether.voice.pushHudToast({
+            text: nextMuted ? 'Mic muted' : 'Mic live',
+            tone: nextMuted ? 'muted' : 'accent',
+          });
+          return;
+        }
+
+        case 'ptt-down': {
+          if (current.status !== 'connected') {
+            void window.watchTogether.voice.pushHudToast({
+              text: 'Join voice chat first',
+              tone: 'warn',
+            });
+            return;
+          }
+          client.startPushToTalk();
+          return;
+        }
+
+        case 'ptt-up': {
+          client.endPushToTalk();
+          return;
+        }
+
+        case 'voice-vol-delta': {
+          const currentPct = Math.round(current.volume * 100);
+          const nextPct = Math.max(0, Math.min(200, currentPct + action.deltaPct));
+          client.setVolume(nextPct / 100);
+          void window.watchTogether.voice.pushHudToast({
+            text: `Partner volume ${nextPct}%`,
+            tone: 'info',
+          });
+          return;
+        }
+
+        case 'reaction': {
+          sendReaction(action.slot);
+          return;
+        }
+
+        case 'hud-ready':
+          return;
+      }
+    },
+    [sendReaction],
+  );
+
+  // Subscribe to in-mpv hotkeys emitted from the bundled Lua HUD script
+  useEffect(() => {
+    return window.watchTogether.voice.onHudAction(handleHudAction);
+  }, [handleHudAction]);
+
+  // Also support the exact same Alt shortcuts when Watch Together window has focus
+  useEffect(() => {
+    if (state.status !== 'connected') return;
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if (isEditableTarget(event.target)) return;
+
+      const code = event.code;
+      if (code === 'KeyM') {
+        event.preventDefault();
+        if (!event.repeat) handleHudAction({ type: 'mic-toggle' });
+        return;
+      }
+      if (code === 'KeyV') {
+        event.preventDefault();
+        if (!event.repeat) handleHudAction({ type: 'ptt-down' });
+        return;
+      }
+      if (code === 'ArrowUp') {
+        event.preventDefault();
+        handleHudAction({ type: 'voice-vol-delta', deltaPct: MPV_HUD_VOLUME_STEP_PCT });
+        return;
+      }
+      if (code === 'ArrowDown') {
+        event.preventDefault();
+        handleHudAction({ type: 'voice-vol-delta', deltaPct: -MPV_HUD_VOLUME_STEP_PCT });
+        return;
+      }
+      if (
+        code === 'Digit1' ||
+        code === 'Digit2' ||
+        code === 'Digit3' ||
+        code === 'Digit4' ||
+        code === 'Digit5'
+      ) {
+        event.preventDefault();
+        if (!event.repeat) {
+          handleHudAction({
+            type: 'reaction',
+            slot: Number(code.slice(5)) as 1 | 2 | 3 | 4 | 5,
+          });
+        }
+      }
+    };
+
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.code === 'KeyV' || event.key === 'Alt') {
+        if (clientRef.current?.getState().pttActive) {
+          handleHudAction({ type: 'ptt-up' });
+        }
+      }
+    };
+
+    const onBlur = () => {
+      if (clientRef.current?.getState().pttActive) {
+        handleHudAction({ type: 'ptt-up' });
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [state.status, handleHudAction]);
+
   const joinVoice = useCallback(async () => {
     if (!syncPlay.inGroup || !syncPlay.groupId) return;
     try {
@@ -169,12 +466,30 @@ export function useVoiceChat(opts: {
   }, []);
 
   const toggleMuted = useCallback(() => {
-    clientRef.current!.toggleMuted();
+    const nextMuted = !clientRef.current!.getState().muted;
+    clientRef.current!.setMuted(nextMuted);
+    void window.watchTogether.voice.pushHudToast({
+      text: nextMuted ? 'Mic muted' : 'Mic live',
+      tone: nextMuted ? 'muted' : 'accent',
+    });
   }, []);
 
   const setVolume = useCallback((volume: number) => {
     clientRef.current!.setVolume(volume);
   }, []);
+
+  const setAutoDuckEnabled = useCallback(
+    async (enabled: boolean) => {
+      await onSetAutoDuckEnabled(enabled);
+      if (clientRef.current!.getState().status === 'connected') {
+        void window.watchTogether.voice.pushHudToast({
+          text: enabled ? 'Auto-ducking on' : 'Auto-ducking off',
+          tone: enabled ? 'accent' : 'info',
+        });
+      }
+    },
+    [onSetAutoDuckEnabled],
+  );
 
   const setInputDevice = useCallback(async (deviceId: string) => {
     try {
@@ -200,10 +515,13 @@ export function useVoiceChat(opts: {
     state,
     roomPeers,
     devices,
+    autoDuckEnabled,
+    setAutoDuckEnabled,
     joinVoice,
     leaveVoice,
     toggleMuted,
     setVolume,
+    sendReaction,
     setInputDevice,
     setOutputDevice,
     refreshDevices,

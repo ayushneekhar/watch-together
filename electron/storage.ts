@@ -50,6 +50,7 @@ export function getDefaultSettings(): AppSettings {
     smartDownloadsKeepNext: 2,
     smartDownloadsAutoDeleteDays: 3,
     autoConnectTailscale: true,
+    voiceAutoDuck: true,
   };
 }
 

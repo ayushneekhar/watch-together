@@ -1,11 +1,17 @@
 import {
   buildVoiceRoomsUrl,
   buildVoiceWsUrl,
+  getVoiceReactionById,
+  getVoiceReactionBySlot,
   PeerIceCandidateQueue,
+  resolveVoiceReaction,
   shouldInitiateWebRtcOffer,
   VOICE_ICE_SERVERS,
   type VoiceClientMessage,
   type VoicePeerInfo,
+  type VoiceReactionEvent,
+  type VoiceReactionId,
+  type VoiceReactionPreset,
   type VoiceRoomsResponse,
   type VoiceServerMessage,
 } from '../../shared/voice';
@@ -22,11 +28,17 @@ export interface VoiceClientState {
   selfPeerId: string | null;
   muted: boolean;
   speaking: boolean;
+  pttActive: boolean;
   peers: VoicePeerView[];
   volume: number; // 0.0 to 2.0 (0% to 200%)
   inputDeviceId: string;
   outputDeviceId: string;
   error: string | null;
+}
+
+export interface PartnerAudioSample {
+  rms: number;
+  speaking: boolean;
 }
 
 export interface VoiceJoinOptions {
@@ -63,7 +75,8 @@ interface SavedVoicePrefs {
 const VOICE_PREFS_STORAGE_KEY = 'wt_voice_prefs_v1';
 const SPEAKING_RMS_THRESHOLD = 0.02;
 const SPEAKING_HANGOVER_MS = 350;
-const SPEAKING_POLL_MS = 100;
+const SPEAKING_POLL_MS = 40;
+const PARTNER_AUDIO_SILENCE_FLOOR = 0.005;
 const STATE_SEND_MIN_INTERVAL_MS = 220;
 const WS_PING_INTERVAL_MS = 25_000;
 
@@ -127,6 +140,8 @@ export async function fetchVoiceRoomPeers(
 
 export class VoiceChatClient {
   private readonly listeners = new Set<(state: VoiceClientState) => void>();
+  private readonly reactionListeners = new Set<(event: VoiceReactionEvent) => void>();
+  private readonly partnerAudioListeners = new Set<(sample: PartnerAudioSample) => void>();
   private readonly peers = new Map<string, RemotePeerRuntime>();
   private readonly iceQueue = new PeerIceCandidateQueue();
   private readonly sampleBuffer: Float32Array<ArrayBuffer> = new Float32Array(512);
@@ -136,10 +151,12 @@ export class VoiceChatClient {
   private selfPeerId: string | null = null;
   private muted = false;
   private speaking = false;
+  private pttActive = false;
   private volume: number;
   private inputDeviceId: string;
   private outputDeviceId: string;
   private error: string | null = null;
+  private lastPartnerAudioActive = false;
 
   private ws: WebSocket | null = null;
   private localStream: MediaStream | null = null;
@@ -183,6 +200,20 @@ export class VoiceChatClient {
     };
   }
 
+  subscribeReactions(listener: (event: VoiceReactionEvent) => void): () => void {
+    this.reactionListeners.add(listener);
+    return () => {
+      this.reactionListeners.delete(listener);
+    };
+  }
+
+  subscribePartnerAudio(listener: (sample: PartnerAudioSample) => void): () => void {
+    this.partnerAudioListeners.add(listener);
+    return () => {
+      this.partnerAudioListeners.delete(listener);
+    };
+  }
+
   getState(): VoiceClientState {
     const peers: VoicePeerView[] = Array.from(this.peers.values()).map((entry) => ({
       ...entry.info,
@@ -196,6 +227,7 @@ export class VoiceChatClient {
       selfPeerId: this.selfPeerId,
       muted: this.muted,
       speaking: this.muted ? false : this.speaking,
+      pttActive: this.pttActive,
       peers,
       volume: this.volume,
       inputDeviceId: this.inputDeviceId,
@@ -216,6 +248,7 @@ export class VoiceChatClient {
     this.selfPeerId = null;
     this.muted = false;
     this.speaking = false;
+    this.pttActive = false;
     this.error = null;
     this.emit();
 
@@ -253,11 +286,13 @@ export class VoiceChatClient {
     this.selfPeerId = null;
     this.muted = false;
     this.speaking = false;
+    this.pttActive = false;
     this.error = errorMessage;
     this.emit();
   }
 
   setMuted(muted: boolean): void {
+    this.pttActive = false;
     this.muted = muted;
     if (this.localStream) {
       for (const track of this.localStream.getAudioTracks()) {
@@ -274,6 +309,42 @@ export class VoiceChatClient {
 
   toggleMuted(): void {
     this.setMuted(!this.muted);
+  }
+
+  startPushToTalk(): boolean {
+    if (this.status !== 'connected' || this.pttActive) return false;
+    this.pttActive = true;
+    this.muted = false;
+    if (this.localStream) {
+      for (const track of this.localStream.getAudioTracks()) {
+        track.enabled = true;
+      }
+    }
+    this.sendLocalState(true);
+    this.emit();
+    return true;
+  }
+
+  endPushToTalk(): boolean {
+    if (!this.pttActive) return false;
+    this.setMuted(true);
+    return true;
+  }
+
+  sendReaction(slotOrId: number | VoiceReactionId): VoiceReactionPreset | null {
+    const preset =
+      typeof slotOrId === 'number'
+        ? getVoiceReactionBySlot(slotOrId)
+        : getVoiceReactionById(slotOrId);
+    if (!preset) return null;
+    if (this.status === 'connected') {
+      this.sendWsMessage({
+        type: 'reaction',
+        reactionId: preset.id,
+        emoji: preset.emoji,
+      });
+    }
+    return preset;
   }
 
   setVolume(volume: number): void {
@@ -495,17 +566,42 @@ export class VoiceChatClient {
         }
       }
 
+      let maxRemoteRms = 0;
+      let hasRemoteAnalyser = false;
+      let anyServerFallbackSpeaking = false;
+
       for (const peer of this.peers.values()) {
-        if (!peer.audioAnalyser) continue;
-        const rms = computeAnalyserRms(peer.audioAnalyser, this.sampleBuffer);
-        if (rms >= SPEAKING_RMS_THRESHOLD) {
-          peer.lastSpeechAt = now;
+        if (peer.audioAnalyser) {
+          hasRemoteAnalyser = true;
+          const rms = computeAnalyserRms(peer.audioAnalyser, this.sampleBuffer);
+          if (!peer.info.muted) {
+            if (rms > maxRemoteRms) maxRemoteRms = rms;
+          }
+          if (rms >= SPEAKING_RMS_THRESHOLD) {
+            peer.lastSpeechAt = now;
+          }
+          const nextRemoteSpeaking =
+            !peer.info.muted && now - peer.lastSpeechAt < SPEAKING_HANGOVER_MS;
+          if (nextRemoteSpeaking !== peer.localAudioSpeaking) {
+            peer.localAudioSpeaking = nextRemoteSpeaking;
+            changed = true;
+          }
+        } else if (!peer.info.muted && peer.serverSpeaking) {
+          anyServerFallbackSpeaking = true;
         }
-        const nextRemoteSpeaking =
-          !peer.info.muted && now - peer.lastSpeechAt < SPEAKING_HANGOVER_MS;
-        if (nextRemoteSpeaking !== peer.localAudioSpeaking) {
-          peer.localAudioSpeaking = nextRemoteSpeaking;
-          changed = true;
+      }
+
+      const fallbackSpeaking = !hasRemoteAnalyser && anyServerFallbackSpeaking;
+      const partnerAudioActive =
+        maxRemoteRms >= PARTNER_AUDIO_SILENCE_FLOOR || fallbackSpeaking;
+      if (partnerAudioActive || this.lastPartnerAudioActive) {
+        this.lastPartnerAudioActive = partnerAudioActive;
+        const sample: PartnerAudioSample = {
+          rms: partnerAudioActive ? maxRemoteRms : 0,
+          speaking: fallbackSpeaking,
+        };
+        for (const listener of this.partnerAudioListeners) {
+          listener(sample);
         }
       }
 
@@ -629,6 +725,27 @@ export class VoiceChatClient {
           peer.lastSpeechAt = 0;
         }
         this.emit();
+        break;
+      }
+
+      case 'reaction': {
+        const resolved = resolveVoiceReaction({
+          reactionId: msg.reactionId,
+          emoji: msg.emoji,
+        });
+        if (!resolved) return;
+        const evt: VoiceReactionEvent = {
+          peerId: msg.peerId,
+          userId: msg.userId,
+          userName: msg.userName,
+          ...(resolved.reactionId ? { reactionId: resolved.reactionId } : {}),
+          emoji: resolved.emoji,
+          label: resolved.label,
+          sentAt: msg.sentAt,
+        };
+        for (const listener of this.reactionListeners) {
+          listener(evt);
+        }
         break;
       }
 
@@ -1006,6 +1123,12 @@ export class VoiceChatClient {
     this.stopMediaStream(this.localStream);
     this.localStream = null;
     this.lastLocalSpeechAt = 0;
+    if (this.lastPartnerAudioActive) {
+      this.lastPartnerAudioActive = false;
+      for (const listener of this.partnerAudioListeners) {
+        listener({ rms: 0, speaking: false });
+      }
+    }
   }
 
   private emit(): void {

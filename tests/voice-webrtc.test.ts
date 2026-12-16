@@ -3,13 +3,18 @@ import {
   buildVoiceRoomsUrl,
   buildVoiceWsUrl,
   compareUtf8Lexicographical,
+  getVoiceReactionById,
+  getVoiceReactionBySlot,
   isLoopbackAddress,
   normalizeVoiceDeviceName,
+  normalizeVoiceReactionEmoji,
   normalizeVoiceRoomId,
   PeerIceCandidateQueue,
+  resolveVoiceReaction,
   shouldInitiateWebRtcOffer,
   VOICE_DEFAULT_DEVICE_NAME,
   VOICE_ICE_SERVERS,
+  VOICE_REACTIONS,
 } from '../shared/voice';
 
 describe('WebRTC deterministic initiator & voice helpers', () => {
@@ -114,5 +119,35 @@ describe('WebRTC deterministic initiator & voice helpers', () => {
     expect(isLoopbackAddress('100.64.0.5')).toBe(false);
     expect(isLoopbackAddress('192.168.1.10')).toBe(false);
     expect(isLoopbackAddress(undefined)).toBe(false);
+  });
+
+  it('resolves and validates emoji reactions cleanly', () => {
+    expect(VOICE_REACTIONS).toHaveLength(5);
+    expect(getVoiceReactionBySlot(1)?.id).toBe('laugh');
+    expect(getVoiceReactionBySlot(5)?.id).toBe('fire');
+    expect(getVoiceReactionBySlot(0)).toBeNull();
+    expect(getVoiceReactionBySlot(6)).toBeNull();
+    expect(getVoiceReactionById('heart')?.emoji).toBe('❤️');
+    expect(getVoiceReactionById('unknown')).toBeNull();
+
+    expect(resolveVoiceReaction({ reactionId: 'wow' })).toEqual({
+      reactionId: 'wow',
+      emoji: '😮',
+      label: 'Whoa',
+    });
+    expect(resolveVoiceReaction({ emoji: '❤' })).toEqual({
+      reactionId: 'heart',
+      emoji: '❤️',
+      label: 'Love',
+    });
+    expect(resolveVoiceReaction({ emoji: '🎉' })).toEqual({
+      emoji: '🎉',
+      label: '',
+    });
+
+    expect(normalizeVoiceReactionEmoji('   ')).toBeNull();
+    expect(normalizeVoiceReactionEmoji('😂\n')).toBeNull();
+    expect(normalizeVoiceReactionEmoji('a'.repeat(17))).toBeNull();
+    expect(resolveVoiceReaction({ emoji: '\u0007' })).toBeNull();
   });
 });
