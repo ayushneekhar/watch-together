@@ -95,7 +95,14 @@ export const App: React.FC = () => {
   const [tailscaleBusy, setTailscaleBusy] = useState<TailscaleBusyState>(null);
   const [tailscalePermissionDenied, setTailscalePermissionDenied] = useState(false);
   const [libraryRefreshKey, setLibraryRefreshKey] = useState(0);
+  const [detailRefreshKey, setDetailRefreshKey] = useState(0);
   const autoConnectAttemptedRef = useRef(false);
+  const selectedItemRef = useRef<MediaItem | null>(null);
+  const lastDetailContextRef = useRef<{ detailItem: MediaItem; playedItemId: string } | null>(null);
+  const isOfflineRef = useRef(false);
+
+  selectedItemRef.current = selectedItem;
+  isOfflineRef.current = Boolean(session?.offline);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -176,6 +183,66 @@ export const App: React.FC = () => {
     });
     const unsubDl = window.watchTogether.downloads.onUpdated(setDownloads);
     const unsubPlayer = window.watchTogether.player.onStateChanged(setPlayer);
+    const unsubPlaybackStopped = window.watchTogether.player.onPlaybackStopped((evt) => {
+      // Refresh HomeView resume cards & Details modal immediately after reportPlaybackStopped completes
+      setLibraryRefreshKey((k) => k + 1);
+      setDetailRefreshKey((k) => k + 1);
+
+      const patchItem = (item: MediaItem): MediaItem => {
+        if (item.id !== evt.itemId) return item;
+        const nextTicks = evt.played ? 0 : evt.positionTicks;
+        const nextPct =
+          !evt.played && evt.runtimeTicks && evt.runtimeTicks > 0
+            ? Math.min(100, (nextTicks / evt.runtimeTicks) * 100)
+            : evt.played
+              ? 100
+              : 0;
+        return {
+          ...item,
+          played: evt.played,
+          playbackPositionTicks: nextTicks,
+          playedPercentage: nextPct,
+          ...(evt.runtimeTicks ? { runtimeTicks: evt.runtimeTicks } : {}),
+        };
+      };
+
+      const openDetail = selectedItemRef.current;
+      if (openDetail) {
+        if (openDetail.id === evt.itemId) {
+          setSelectedItem((prev) => (prev ? patchItem(prev) : prev));
+        }
+        return;
+      }
+
+      const lastCtx = lastDetailContextRef.current;
+      const matchesLastContext = Boolean(
+        lastCtx &&
+          (lastCtx.playedItemId === evt.itemId ||
+            lastCtx.detailItem.id === evt.itemId ||
+            (evt.seriesId && lastCtx.detailItem.id === evt.seriesId)),
+      );
+
+      if (matchesLastContext && lastCtx) {
+        const targetDetail = patchItem(lastCtx.detailItem);
+        setSelectedItem(targetDetail);
+        if (!isOfflineRef.current) {
+          void window.watchTogether.library
+            .getItem(targetDetail.id)
+            .then((fresh) => {
+              setSelectedItem((prev) => (prev && prev.id === fresh.id ? fresh : prev));
+            })
+            .catch(() => {});
+        }
+      } else if (evt.ended && !isOfflineRef.current) {
+        // Auto-close on video end returns back to the Details page even if launched outside Details
+        void window.watchTogether.library
+          .getItem(evt.itemId)
+          .then((fresh) => {
+            setSelectedItem(patchItem(fresh));
+          })
+          .catch(() => {});
+      }
+    });
     const unsubSync = window.watchTogether.syncPlay.onStateChanged(setSyncPlay);
     const unsubUpdate = window.watchTogether.updates.onStateChanged(setUpdateState);
 
@@ -190,6 +257,7 @@ export const App: React.FC = () => {
       unsubSession();
       unsubDl();
       unsubPlayer();
+      unsubPlaybackStopped();
       unsubSync();
       unsubUpdate();
     };
@@ -694,7 +762,13 @@ export const App: React.FC = () => {
         {/* Main Content */}
         <div className="flex min-w-0 flex-1 flex-col bg-black">
           {/* Full-width draggable top window bar */}
-          <div className="titlebar-drag flex h-10 shrink-0 items-center justify-end border-b border-[#141414] bg-black px-5">
+          <div className="titlebar-drag flex h-10 shrink-0 items-center justify-end gap-3 border-b border-[#141414] bg-black px-5">
+            {syncPlay.inGroup && syncPlay.reconnecting && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-[#F2B544]/35 bg-[#1F1A0D] px-2.5 py-0.5 text-[11px] font-medium text-[#F2B544]">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                Reconnecting to room…
+              </span>
+            )}
             <span className="text-[11px] text-[#555555]">
               {isOffline ? `${session.serverName} · Offline` : session.serverName}
             </span>
@@ -860,13 +934,20 @@ export const App: React.FC = () => {
           downloads={downloads}
           defaultQuality={settings.defaultQuality}
           watchButtonLabel={partner.watchButtonLabel}
+          refreshKey={detailRefreshKey}
           onClose={() => setSelectedItem(null)}
           onStartDownload={handleStartDownload}
           onLinkFile={async (itemId) => {
             await handleLinkFile(itemId);
           }}
-          onPlaySolo={handlePlaySolo}
-          onWatchTogether={handleWatchTogether}
+          onPlaySolo={async (itemId, allowStreamFallback) => {
+            lastDetailContextRef.current = { detailItem: selectedItem, playedItemId: itemId };
+            await handlePlaySolo(itemId, allowStreamFallback);
+          }}
+          onWatchTogether={async (itemId) => {
+            lastDetailContextRef.current = { detailItem: selectedItem, playedItemId: itemId };
+            await handleWatchTogether(itemId);
+          }}
         />
       )}
 

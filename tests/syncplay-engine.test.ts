@@ -6,6 +6,7 @@ import {
   computeTimeSyncSample,
   evaluateDrift,
   planSyncPlayCommand,
+  reconnectDelayMs,
   secondsToTicks,
   ticksToSeconds,
 } from '../shared/syncplay-engine';
@@ -197,5 +198,55 @@ describe('SyncPlayEngine stateful timeline', () => {
     const drift3 = engine.checkDrift(302.0, t0 + 20_000);
     expect(drift3.action).toBe('none');
     expect(ticksToSeconds(engine.getTimeline().anchorPositionTicks)).toBeCloseTo(302, 2);
+  });
+
+  it('computes capped exponential reconnect backoff 1s -> 2s -> 4s -> 8s', () => {
+    expect(reconnectDelayMs(0)).toBe(1000);
+    expect(reconnectDelayMs(1)).toBe(2000);
+    expect(reconnectDelayMs(2)).toBe(4000);
+    expect(reconnectDelayMs(3)).toBe(8000);
+    expect(reconnectDelayMs(4)).toBe(8000);
+    expect(reconnectDelayMs(10)).toBe(8000);
+    expect(reconnectDelayMs(-2)).toBe(1000);
+  });
+
+  it('tracks sticky room and intentionalLeave separately for auto-rejoin decisions', () => {
+    const engine = new SyncPlayEngine();
+    expect(engine.shouldAutoRejoin()).toBe(false);
+    expect(engine.isIntentionalLeave()).toBe(false);
+
+    engine.enterRoom('room-sticky');
+    expect(engine.getStickyGroupId()).toBe('room-sticky');
+    expect(engine.isIntentionalLeave()).toBe(false);
+    expect(engine.shouldAutoRejoin()).toBe(true);
+
+    // Explicit Leave Room permanently disables auto-rejoin until user joins another room
+    engine.markIntentionalLeave();
+    expect(engine.isIntentionalLeave()).toBe(true);
+    expect(engine.getStickyGroupId()).toBeNull();
+    expect(engine.shouldAutoRejoin()).toBe(false);
+
+    // Joining a new room resets intentionalLeave
+    engine.enterRoom('room-2');
+    expect(engine.isIntentionalLeave()).toBe(false);
+    expect(engine.shouldAutoRejoin()).toBe(true);
+  });
+
+  it('anchors PlayQueue timeline to localNowMs and supports smoothRejoin drift recovery', () => {
+    const engine = new SyncPlayEngine();
+    const t0 = 500_000;
+    engine.setTimelineFromQueue({
+      playlistItemId: 'pl-live',
+      startPositionTicks: secondsToTicks(600),
+      isPlaying: true,
+      localNowMs: t0,
+    });
+
+    // 2 seconds later, expected position is 602s
+    expect(ticksToSeconds(engine.estimateServerPositionTicks(t0 + 2000))).toBeCloseTo(602, 2);
+
+    // 2.5s drift normally triggers hard seek, but smoothRejoin recovers gently via speed nudge
+    expect(engine.checkDrift(599.5, t0 + 2000, false).action).toBe('seek');
+    expect(engine.checkDrift(599.5, t0 + 2000, true).action).toBe('speed');
   });
 });

@@ -17,6 +17,7 @@ import type { MpvTrack, PlayerState } from '../shared/types';
 
 interface MpvIpcMessage {
   event?: string;
+  reason?: string;
   id?: number;
   name?: string;
   data?: unknown;
@@ -171,6 +172,8 @@ export class MpvController extends EventEmitter {
   private expectedRemotePause: boolean | null = null;
   private expectedRemoteSeekSec: number | null = null;
   private fileLoaded = false;
+  private ended = false;
+  private decoding = false;
   private readyResolvers: Array<() => void> = [];
   private lastStateEmitMs = 0;
 
@@ -246,7 +249,7 @@ export class MpvController extends EventEmitter {
     const args: string[] = [
       `--input-ipc-server=${this.ipcPath}`,
       '--idle=no',
-      '--keep-open=yes',
+      '--keep-open=no',
       '--osc=yes',
       '--osd-level=1',
       // Watch Together passes every subtitle explicitly; mpv's own `<stem>.*.srt` sidecar
@@ -277,6 +280,9 @@ export class MpvController extends EventEmitter {
     args.push(opts.source);
 
     this.fileLoaded = false;
+    this.ended = false;
+    this.decoding = true;
+    this.lineBuffer = '';
     this.readyResolvers = [];
     this.remoteSuppressUntilMs = Date.now() + 2000;
     this.expectedRemotePause = Boolean(opts.startPaused);
@@ -307,13 +313,16 @@ export class MpvController extends EventEmitter {
     });
 
     proc.on('exit', (code, signal) => {
+      if (this.proc !== proc) return;
+      const { durationSec } = this.state;
+      const ended = this.ended;
       const wasItemId = this.state.itemId;
       const lastPos = this.state.positionSec;
       this.cleanupIpc();
       this.proc = null;
       this.state = this.createIdleState();
       this.emitState(true);
-      this.emit('exit', { itemId: wasItemId, positionSec: lastPos, code, signal, stderr: stderrTail });
+      this.emit('exit', { itemId: wasItemId, positionSec: lastPos, durationSec, ended, code, signal, stderr: stderrTail });
     });
 
     await this.connectIpc(8000);
@@ -339,6 +348,14 @@ export class MpvController extends EventEmitter {
     });
   }
 
+  async waitForDecode(timeoutMs = 8000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (this.decoding || this.state.buffering) {
+      if (!this.isRunning() || Date.now() >= deadline) throw new Error('mpv did not finish decoding');
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+
   async setPause(paused: boolean, fromRemote = false): Promise<void> {
     if (!this.socket) return;
     if (fromRemote) {
@@ -357,7 +374,13 @@ export class MpvController extends EventEmitter {
       this.remoteSuppressUntilMs = Math.max(this.remoteSuppressUntilMs, Date.now() + 1400);
       this.expectedRemoteSeekSec = clamped;
     }
-    await this.sendCommand(['seek', clamped, 'absolute', 'exact']);
+    this.decoding = true;
+    try {
+      await this.sendCommand(['seek', clamped, 'absolute', 'exact']);
+    } catch (error) {
+      this.decoding = false;
+      throw error;
+    }
     this.state.positionSec = clamped;
     this.emitState(true);
   }
@@ -461,6 +484,14 @@ export class MpvController extends EventEmitter {
   async stop(): Promise<void> {
     if (this.socket) {
       try {
+        const pos = await this.sendCommand(['get_property', 'time-pos']).catch(() => null);
+        if (typeof pos === 'number' && Number.isFinite(pos)) this.state.positionSec = pos;
+        if (this.state.durationSec <= 0) {
+          const dur = await this.sendCommand(['get_property', 'duration']).catch(() => null);
+          if (typeof dur === 'number' && Number.isFinite(dur) && dur > 0) {
+            this.state.durationSec = dur;
+          }
+        }
         await this.sendCommand(['quit']);
       } catch {
         // ignore
@@ -609,7 +640,11 @@ export class MpvController extends EventEmitter {
         continue;
       }
 
-      if (msg.event === 'file-loaded') {
+      if (msg.event === 'end-file' && msg.reason === 'eof') {
+        this.ended = true;
+      } else if (msg.event === 'playback-restart') {
+        this.decoding = false;
+      } else if (msg.event === 'file-loaded') {
         this.markFileLoaded();
       } else if (msg.event === 'seek') {
         // Wait briefly for time-pos update then determine if user-initiated
@@ -639,6 +674,7 @@ export class MpvController extends EventEmitter {
   private markFileLoaded(): void {
     if (this.fileLoaded) return;
     this.fileLoaded = true;
+    this.decoding = false;
     this.state.buffering = false;
     const resolvers = this.readyResolvers.splice(0);
     for (const r of resolvers) r();
@@ -650,6 +686,10 @@ export class MpvController extends EventEmitter {
     if (name === 'time-pos' && typeof data === 'number' && Number.isFinite(data)) {
       this.state.positionSec = data;
       this.emitState(false);
+    } else if (name === 'eof-reached' && data === true) {
+      this.ended = true;
+    } else if (name === 'seeking' && data === false) {
+      this.decoding = false;
     } else if (name === 'duration' && typeof data === 'number' && Number.isFinite(data)) {
       this.state.durationSec = data;
       if (data > 0) this.markFileLoaded();

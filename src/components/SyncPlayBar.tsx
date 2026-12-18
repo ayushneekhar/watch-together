@@ -205,13 +205,10 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
             <div className="mt-0.5 flex items-center gap-1.5 truncate text-[11.5px] text-[#A8A8A8]">
               <span className="truncate">{roomPresenceLabel}</span>
               {syncPlay.reconnecting ? (
-                <>
-                  <span className="text-[#707070]">·</span>
-                  <span className="inline-flex shrink-0 items-center gap-1 text-[#F2B544]">
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                    Reconnecting…
-                  </span>
-                </>
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[#F2B544]/35 bg-[#1F1A0D] px-2 py-0.5 text-[10.5px] font-medium text-[#F2B544]">
+                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                  Reconnecting to room…
+                </span>
               ) : (
                 <>
                   <span className="shrink-0">· {syncPlay.groupState}</span>

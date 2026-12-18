@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
 import WebSocket from 'ws';
-import type { SyncPlayServerCommand } from '../shared/syncplay-engine';
+import { reconnectDelayMs, type SyncPlayServerCommand } from '../shared/syncplay-engine';
 import type { RawJellyfinSession } from '../shared/syncplay-enrichment';
 import type {
   HomeData,
@@ -246,6 +246,7 @@ export class JellyfinClient extends EventEmitter {
   private deviceName = os.hostname() || 'Desktop';
 
   private ws: WebSocket | null = null;
+  private heartbeat?: NodeJS.Timeout;
   private keepAliveTimer: NodeJS.Timeout | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempt = 0;
@@ -748,6 +749,7 @@ export class JellyfinClient extends EventEmitter {
   // --- WebSocket Connection ---
   connectWebSocket(): void {
     if (!this.serverUrl || !this.accessToken || !this.deviceId) return;
+    if (this.shouldReconnect) return;
     this.shouldReconnect = true;
     this.openSocket();
   }
@@ -755,10 +757,12 @@ export class JellyfinClient extends EventEmitter {
   disconnectWebSocket(): void {
     this.shouldReconnect = false;
     this.wasConnectedOnce = false;
+    this.reconnectAttempt = 0;
     this.clearTimers();
     if (this.ws) {
       try {
         this.ws.removeAllListeners();
+        this.ws.on('error', () => {});
         this.ws.close();
       } catch {
         // ignore
@@ -776,6 +780,7 @@ export class JellyfinClient extends EventEmitter {
     if (this.ws) {
       try {
         this.ws.removeAllListeners();
+        this.ws.on('error', () => {});
         this.ws.terminate();
       } catch {
         // ignore
@@ -787,11 +792,30 @@ export class JellyfinClient extends EventEmitter {
     const wsUrl = `${wsBase}/socket?api_key=${encodeURIComponent(this.accessToken)}&deviceId=${encodeURIComponent(this.deviceId)}`;
 
     const ws = new WebSocket(wsUrl, {
+      handshakeTimeout: 8000,
       headers: { Authorization: this.buildAuthHeader(true) },
     });
     this.ws = ws;
 
+    let awaitingPong = false;
+    ws.on('pong', () => {
+      awaitingPong = false;
+    });
     ws.on('open', () => {
+      // A half-open Wi-Fi connection may never produce a close frame.
+      if (this.heartbeat) clearInterval(this.heartbeat);
+      this.heartbeat = setInterval(() => {
+        if (awaitingPong) {
+          ws.terminate();
+          return;
+        }
+        awaitingPong = true;
+        try {
+          ws.ping();
+        } catch {
+          ws.terminate();
+        }
+      }, 5000);
       const isReconnect = this.wasConnectedOnce;
       this.wasConnectedOnce = true;
       this.reconnectAttempt = 0;
@@ -803,6 +827,8 @@ export class JellyfinClient extends EventEmitter {
     });
 
     ws.on('message', (raw) => {
+      // Any server traffic proves the socket is alive even if a proxy strips pong frames
+      awaitingPong = false;
       try {
         const msg = JSON.parse(raw.toString('utf-8')) as {
           MessageType?: string;
@@ -823,6 +849,8 @@ export class JellyfinClient extends EventEmitter {
     });
 
     ws.on('close', () => {
+      clearInterval(this.heartbeat);
+      this.ws = null;
       this.clearKeepAlive();
       if (this.wsConnected) {
         this.wsConnected = false;
@@ -868,6 +896,7 @@ export class JellyfinClient extends EventEmitter {
   }
 
   private clearTimers(): void {
+    clearInterval(this.heartbeat);
     this.clearKeepAlive();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -878,7 +907,7 @@ export class JellyfinClient extends EventEmitter {
   private scheduleReconnect(): void {
     if (!this.shouldReconnect) return;
     if (this.reconnectTimer) return;
-    const delay = Math.min(30_000, 1000 * Math.pow(2, Math.min(this.reconnectAttempt, 5)));
+    const delay = reconnectDelayMs(this.reconnectAttempt);
     this.reconnectAttempt++;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;

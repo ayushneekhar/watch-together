@@ -23,6 +23,7 @@ interface ItemDetailModalProps {
   downloads: DownloadEntry[];
   defaultQuality: QualityProfile;
   watchButtonLabel: string;
+  refreshKey?: number;
   onClose: () => void;
   onStartDownload: (itemId: string, quality: QualityProfile) => Promise<void>;
   onLinkFile: (itemId: string) => Promise<void>;
@@ -42,6 +43,7 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
   downloads,
   defaultQuality,
   watchButtonLabel,
+  refreshKey = 0,
   onClose,
   onStartDownload,
   onLinkFile,
@@ -58,6 +60,19 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    setDetail((prev) =>
+      prev.id === item.id
+        ? {
+            ...prev,
+            played: item.played ?? prev.played,
+            playbackPositionTicks: item.playbackPositionTicks ?? prev.playbackPositionTicks,
+            playedPercentage: item.playedPercentage ?? prev.playedPercentage,
+          }
+        : item,
+    );
+  }, [item]);
+
+  useEffect(() => {
     let active = true;
     void window.watchTogether.library
       .getItem(item.id)
@@ -72,14 +87,14 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
         .then((list) => {
           if (!active) return;
           setSeasons(list);
-          if (list[0]) setSelectedSeasonId(list[0].id);
+          setSelectedSeasonId((prev) => prev || list[0]?.id || '');
         })
         .catch(() => {});
     }
     return () => {
       active = false;
     };
-  }, [item.id, item.type]);
+  }, [item.id, item.type, refreshKey]);
 
   useEffect(() => {
     if (item.type !== 'Series' || !selectedSeasonId) return;
@@ -97,7 +112,7 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
     return () => {
       active = false;
     };
-  }, [item.id, item.type, selectedSeasonId]);
+  }, [item.id, item.type, selectedSeasonId, refreshKey]);
 
   const getDownloadForItem = (id: string) =>
     downloads.find((d) => d.itemId === id && d.status === 'completed') ||
@@ -105,6 +120,22 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
 
   const currentDownload = getDownloadForItem(detail.id);
   const isPlayable = detail.type !== 'Series' && detail.type !== 'Season';
+  const resumeTicks = detail.played
+    ? 0
+    : typeof detail.playbackPositionTicks === 'number' && detail.playbackPositionTicks > 0
+      ? detail.playbackPositionTicks
+      : currentDownload?.resumeDirty &&
+          !currentDownload.played &&
+          typeof currentDownload.resumePositionTicks === 'number' &&
+          currentDownload.resumePositionTicks > 0
+        ? currentDownload.resumePositionTicks
+        : 0;
+  const resumeSec = resumeTicks > 0 ? ticksToSeconds(resumeTicks) : 0;
+  const isWatched = Boolean(detail.played) || (Boolean(currentDownload?.played) && resumeSec <= 0);
+  const progressPct =
+    !isWatched && detail.runtimeTicks && detail.runtimeTicks > 0 && resumeTicks > 0
+      ? Math.min(99, Math.round((resumeTicks / detail.runtimeTicks) * 100))
+      : 0;
 
   const runAction = async (key: string, fn: () => Promise<void>) => {
     setBusyAction(key);
@@ -147,6 +178,16 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
               {detail.fileSizeBytes ? (
                 <span className="tabular-nums text-[#666666]">
                   Source {formatBytes(detail.fileSizeBytes)}
+                </span>
+              ) : null}
+              {isPlayable && isWatched ? (
+                <span className="inline-flex items-center gap-1 rounded border border-[#3DDC97]/40 bg-[#0D261B] px-1.5 py-0.5 text-[10px] font-medium text-[#3DDC97]">
+                  <Check className="h-3 w-3" />
+                  Watched
+                </span>
+              ) : isPlayable && resumeSec > 0 ? (
+                <span className="inline-flex items-center gap-1 rounded border border-[#2E2E2E] bg-black px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-[#3DDC97]">
+                  Resume · {formatDuration(resumeSec)}
                 </span>
               ) : null}
             </div>
@@ -238,6 +279,24 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                 </div>
               </div>
 
+              {/* Resume progress bar when mid-video */}
+              {isPlayable && progressPct > 0 && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] tabular-nums text-[#9A9A9A]">
+                    <span className="text-[#3DDC97]">Left off at {formatDuration(resumeSec)}</span>
+                    {detail.runtimeTicks ? (
+                      <span>{formatDuration(ticksToSeconds(detail.runtimeTicks))}</span>
+                    ) : null}
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-black">
+                    <div
+                      className="h-full rounded-full bg-[#3DDC97]"
+                      style={{ width: `${progressPct}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
               {/* Action buttons for playable items (Movie / Episode) */}
               {isPlayable && (
                 <div className="flex flex-wrap items-center gap-2.5 pt-1">
@@ -273,7 +332,9 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                       className="flex items-center gap-2 rounded-lg border border-[#333333] bg-[#1C1C1C] px-4 py-2.5 text-sm font-medium text-[#F5F5F5] hover:border-[#3DDC97]"
                     >
                       <Play className="h-4 w-4 fill-current" />
-                      Play Local ({formatBytes(currentDownload.totalBytes)})
+                      {resumeSec > 0
+                        ? `Resume (${formatDuration(resumeSec)})`
+                        : `Play Local (${formatBytes(currentDownload.totalBytes)})`}
                     </button>
                   ) : currentDownload &&
                     isActiveDownloadStatus(currentDownload.status) ? (
@@ -373,6 +434,19 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                     const epDone = epDl?.status === 'completed';
                     const epBusy =
                       epDl && isActiveDownloadStatus(epDl.status);
+                    const epResumeTicks = ep.played
+                      ? 0
+                      : typeof ep.playbackPositionTicks === 'number' && ep.playbackPositionTicks > 0
+                        ? ep.playbackPositionTicks
+                        : epDl?.resumeDirty && !epDl.played && epDl.resumePositionTicks
+                          ? epDl.resumePositionTicks
+                          : 0;
+                    const epResumeSec = epResumeTicks > 0 ? ticksToSeconds(epResumeTicks) : 0;
+                    const epWatched = Boolean(ep.played) || (Boolean(epDl?.played) && epResumeSec <= 0);
+                    const epProgressPct =
+                      !epWatched && ep.runtimeTicks && ep.runtimeTicks > 0 && epResumeTicks > 0
+                        ? Math.min(99, Math.round((epResumeTicks / ep.runtimeTicks) * 100))
+                        : 0;
 
                     return (
                       <div
@@ -380,7 +454,7 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                         className="flex flex-col gap-3 rounded-lg border border-[#242424] bg-black p-3 sm:flex-row sm:items-center"
                       >
                         <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <span className="shrink-0 font-mono text-xs text-[#3DDC97]">
                               E{String(ep.indexNumber ?? 0).padStart(2, '0')}
                             </span>
@@ -393,6 +467,16 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                                 Local
                               </span>
                             )}
+                            {epWatched ? (
+                              <span className="flex shrink-0 items-center gap-1 rounded border border-[#3DDC97]/30 bg-[#0D261B] px-1.5 py-0.5 text-[10px] font-medium text-[#3DDC97]">
+                                <Check className="h-2.5 w-2.5" />
+                                Watched
+                              </span>
+                            ) : epResumeSec > 0 ? (
+                              <span className="shrink-0 rounded border border-[#2A2A2A] bg-[#141414] px-1.5 py-0.5 text-[10px] tabular-nums text-[#3DDC97]">
+                                Resume · {formatDuration(epResumeSec)}
+                              </span>
+                            ) : null}
                           </div>
                           {ep.overview && (
                             <p className="mt-1 line-clamp-2 text-xs text-[#888888]">{ep.overview}</p>
@@ -405,6 +489,14 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                               <span>Source {formatBytes(ep.fileSizeBytes)}</span>
                             ) : null}
                           </div>
+                          {epProgressPct > 0 && (
+                            <div className="mt-1.5 h-1 w-40 overflow-hidden rounded-full bg-[#181818]">
+                              <div
+                                className="h-full rounded-full bg-[#3DDC97]"
+                                style={{ width: `${epProgressPct}%` }}
+                              />
+                            </div>
+                          )}
                         </div>
 
                         <div className="flex shrink-0 items-center gap-2">
@@ -419,7 +511,7 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                               }
                               className="rounded-lg border border-[#2E2E2E] bg-[#141414] px-3 py-1.5 text-xs font-medium text-[#F5F5F5] hover:border-[#3DDC97]"
                             >
-                              Play Local
+                              {epResumeSec > 0 ? `Resume (${formatDuration(epResumeSec)})` : 'Play Local'}
                             </button>
                           ) : epBusy ? (
                             <span className="flex items-center gap-1.5 rounded-lg border border-[#242424] px-3 py-1.5 text-xs text-[#9A9A9A]">

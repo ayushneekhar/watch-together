@@ -1,5 +1,16 @@
 import { TICKS_PER_MS, TICKS_PER_SECOND } from './types';
 
+export const RECONNECT_BACKOFF_BASE_MS = 1000;
+export const RECONNECT_BACKOFF_CAP_MS = 8000;
+
+/**
+ * Exponential reconnect backoff: 1s -> 2s -> 4s -> 8s (capped).
+ */
+export function reconnectDelayMs(attempt: number): number {
+  const safeAttempt = Math.max(0, Math.floor(attempt));
+  return Math.min(RECONNECT_BACKOFF_CAP_MS, RECONNECT_BACKOFF_BASE_MS * 2 ** Math.min(safeAttempt, 3));
+}
+
 export interface TimeSyncSample {
   clientSendMs: number;
   serverReceiveMs: number;
@@ -209,6 +220,8 @@ export function evaluateDrift(
 export class SyncPlayEngine {
   private serverTimeOffsetMs = 0;
   private rttMs = 0;
+  private stickyGroupId: string | null = null;
+  private intentionalLeave = false;
   private timeline: PlaybackTimeline = {
     isPlaying: false,
     anchorPositionTicks: 0,
@@ -219,6 +232,58 @@ export class SyncPlayEngine {
 
   constructor(config: DriftConfig = DEFAULT_DRIFT_CONFIG) {
     this.config = config;
+  }
+
+  /**
+   * Mark a SyncPlay group as the active sticky room. Any non-intentional drop
+   * (WS close, timeout, transient NotInGroup/GroupLeft) will auto-rejoin this room.
+   */
+  enterRoom(groupId: string): void {
+    this.stickyGroupId = groupId;
+    this.intentionalLeave = false;
+  }
+
+  /**
+   * User explicitly clicked Leave Room — stops all automatic WebSocket/group rejoin.
+   */
+  markIntentionalLeave(): void {
+    this.intentionalLeave = true;
+    this.stickyGroupId = null;
+    this.timeline = {
+      isPlaying: false,
+      anchorPositionTicks: 0,
+      anchorWhenServerMs: 0,
+      playlistItemId: null,
+    };
+  }
+
+  /**
+   * Confirmed server-side room closure (room no longer exists in GET /SyncPlay/List).
+   */
+  markRoomEnded(): void {
+    this.stickyGroupId = null;
+    this.timeline = {
+      isPlaying: false,
+      anchorPositionTicks: 0,
+      anchorWhenServerMs: 0,
+      playlistItemId: null,
+    };
+  }
+
+  getStickyGroupId(): string | null {
+    return this.stickyGroupId;
+  }
+
+  isIntentionalLeave(): boolean {
+    return this.intentionalLeave;
+  }
+
+  shouldAutoRejoin(): boolean {
+    return Boolean(this.stickyGroupId && !this.intentionalLeave);
+  }
+
+  getReconnectDelayMs(attempt: number): number {
+    return reconnectDelayMs(attempt);
   }
 
   updateTimeSync(samples: TimeSyncSample[]): TimeSyncResult {
@@ -240,16 +305,14 @@ export class SyncPlayEngine {
     playlistItemId: string | null;
     startPositionTicks: number;
     isPlaying: boolean;
-    lastUpdateIso: string;
     localNowMs: number;
   }): void {
-    const parsed = Date.parse(params.lastUpdateIso);
+    // Jellyfin sends a position sampled now. LastUpdate is the playlist edit
+    // time and may predate the current playback position by hours.
     this.timeline = {
       isPlaying: params.isPlaying,
       anchorPositionTicks: params.startPositionTicks,
-      anchorWhenServerMs: Number.isFinite(parsed)
-        ? parsed
-        : localToServerMs(params.localNowMs, this.serverTimeOffsetMs),
+      anchorWhenServerMs: localToServerMs(params.localNowMs, this.serverTimeOffsetMs),
       playlistItemId: params.playlistItemId,
     };
   }
@@ -298,7 +361,7 @@ export class SyncPlayEngine {
     return plan;
   }
 
-  checkDrift(actualPositionSec: number, localNowMs: number): DriftDecision {
+  checkDrift(actualPositionSec: number, localNowMs: number, smoothRejoin = false): DriftDecision {
     if (!this.timeline.isPlaying) {
       return {
         driftSec: 0,
@@ -312,7 +375,11 @@ export class SyncPlayEngine {
       localNowMs,
       this.serverTimeOffsetMs,
     );
-    return evaluateDrift(expected, actualPositionSec, this.config);
+    // A short server-side join handshake can leave an uninterrupted peer
+    // slightly ahead. Recover that gap gradually without replaying frames.
+    return evaluateDrift(expected, actualPositionSec, smoothRejoin
+      ? { ...this.config, maxSpeedNudgeDriftSec: 4 }
+      : this.config);
   }
 
   buildReadyPayload(params: {

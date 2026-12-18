@@ -3,6 +3,7 @@ import type { MpvHudAction } from '../shared/mpv-hud';
 import type {
   AuthSession,
   DownloadEntry,
+  PlaybackStoppedEvent,
   PlayerState,
   SyncPlayState,
   UpdateState,
@@ -72,6 +73,7 @@ const api: WatchTogetherApi = {
     setSubTrack: (trackId) => ipcRenderer.invoke('player:setSubTrack', trackId),
     stop: () => ipcRenderer.invoke('player:stop'),
     onStateChanged: (cb) => subscribe<PlayerState>('player:state', cb),
+    onPlaybackStopped: (cb) => subscribe<PlaybackStoppedEvent>('player:playbackStopped', cb),
   },
   syncPlay: {
     getState: () => ipcRenderer.invoke('syncPlay:getState'),

@@ -227,6 +227,17 @@ export interface PlayerState {
   mpvPath: string | null;
 }
 
+export interface PlaybackStoppedEvent {
+  itemId: string;
+  seriesId?: string;
+  itemType: string;
+  positionTicks: number;
+  runtimeTicks?: number;
+  played: boolean;
+  ended: boolean;
+  reportedOnline: boolean;
+}
+
 export type SyncPlayGroupState = 'Idle' | 'Waiting' | 'Paused' | 'Playing';
 
 export interface SyncPlayGroupInfo {
@@ -468,6 +479,7 @@ export interface WatchTogetherApi {
     setSubTrack: (trackId: number | 'no') => Promise<void>;
     stop: () => Promise<void>;
     onStateChanged: (cb: (state: PlayerState) => void) => () => void;
+    onPlaybackStopped: (cb: (event: PlaybackStoppedEvent) => void) => () => void;
   };
   syncPlay: {
     getState: () => Promise<SyncPlayState>;

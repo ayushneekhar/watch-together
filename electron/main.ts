@@ -15,6 +15,7 @@ import type {
   AppSettings,
   AuthSession,
   DownloadEntry,
+  PlaybackStoppedEvent,
   PlayerState,
   QualityProfile,
   SyncPlayState,
@@ -563,12 +564,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('player:seek', (_evt, positionSec: number) => syncPlay.seek(positionSec));
   ipcMain.handle('player:setAudioTrack', (_evt, trackId: number) => mpv.setAudioTrack(trackId));
   ipcMain.handle('player:setSubTrack', (_evt, trackId: number | 'no') => mpv.setSubTrack(trackId));
-  ipcMain.handle('player:stop', async () => {
-    if (syncPlay.getState().inGroup) {
-      await syncPlay.leaveGroup();
-    }
-    await mpv.stop();
-  });
+  ipcMain.handle('player:stop', () => syncPlay.stopPlayer());
 
   // SyncPlay
   ipcMain.handle('syncPlay:getState', () => syncPlay.getState());
@@ -752,6 +748,18 @@ if (!gotLock) {
     });
     syncPlay.on('state', (state: SyncPlayState) => {
       sendToRenderer('syncPlay:state', state);
+    });
+    syncPlay.on('playback-stopped', (event: PlaybackStoppedEvent) => {
+      sendToRenderer('player:playbackStopped', event);
+      if (
+        event.ended &&
+        process.env.WT_HEADLESS !== '1' &&
+        mainWindow &&
+        !mainWindow.isDestroyed()
+      ) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.focus();
+      }
     });
     voiceCompanion.on('hotkey-action', (action: MpvHudAction) => {
       sendToRenderer('voice:hudAction', action);
