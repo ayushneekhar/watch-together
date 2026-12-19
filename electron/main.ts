@@ -588,7 +588,9 @@ function registerIpcHandlers(): void {
     return syncPlay.seek(positionSec);
   });
   ipcMain.handle('player:setAudioTrack', (_evt, trackId: number) => mpv.setAudioTrack(trackId));
-  ipcMain.handle('player:setSubTrack', (_evt, trackId: number | 'no') => mpv.setSubTrack(trackId));
+  ipcMain.handle('player:setSubTrack', (_evt, trackId: number | 'no') =>
+    syncPlay.setSubtitleTrack(trackId),
+  );
   ipcMain.handle('player:stop', () => {
     const p = mpv.getState();
     telemetry?.log('ui', 'ui.stop_player', {

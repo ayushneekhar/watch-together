@@ -226,3 +226,59 @@ export function formatSubtitleTrackTitle(stream: MediaStreamInfo): string {
   if (stream.isExternal && !/external/i.test(base)) parts.push('External');
   return parts.join(' · ');
 }
+
+/**
+ * Pick a small priority set of embedded text subtitles to pre-cache on disk when
+ * streaming over HTTP (default track first, then English, then first remaining),
+ * so common subtitle switches happen instantly without hammering Jellyfin.
+ */
+export function selectPriorityEmbeddedTextSubtitles(
+  streams: MediaStreamInfo[] | undefined,
+  maxCount = 2,
+): MediaStreamInfo[] {
+  if (maxCount <= 0) return [];
+  const embeddedText = (streams || [])
+    .filter((s) => s.type === 'Subtitle' && !s.isExternal && !isBitmapSubtitleStream(s))
+    .sort((a, b) => a.index - b.index);
+  if (embeddedText.length <= maxCount) return embeddedText;
+
+  const picked: MediaStreamInfo[] = [];
+  const seen = new Set<number>();
+  const add = (stream: MediaStreamInfo | undefined) => {
+    if (!stream || seen.has(stream.index) || picked.length >= maxCount) return;
+    seen.add(stream.index);
+    picked.push(stream);
+  };
+
+  add(embeddedText.find((s) => s.isDefault));
+  add(embeddedText.find((s) => normalizeLanguage(s.language) === 'eng' && !s.isForced));
+  add(embeddedText.find((s) => normalizeLanguage(s.language) === 'eng'));
+  for (const s of embeddedText) {
+    if (picked.length >= maxCount) break;
+    add(s);
+  }
+  return picked;
+}
+
+/**
+ * Deduplicate subtitle tracks in stream mode when an embedded track has already been
+ * extracted and loaded as an external track with matching language and title.
+ */
+export function dedupeStreamSubtitleTracks(
+  subTracks: MpvTrack[],
+  activeSubId: number | null,
+): MpvTrack[] {
+  const externalKeys = new Set<string>();
+  for (const t of subTracks) {
+    if (!t.external) continue;
+    const key = `${normalizeLanguage(t.lang) ?? ''}|${normalizeTitle(t.title)}`;
+    if (key !== '|') externalKeys.add(key);
+  }
+  if (externalKeys.size === 0) return subTracks;
+
+  return subTracks.filter((t) => {
+    if (t.external || t.id === activeSubId) return true;
+    const key = `${normalizeLanguage(t.lang) ?? ''}|${normalizeTitle(t.title)}`;
+    return !externalKeys.has(key);
+  });
+}

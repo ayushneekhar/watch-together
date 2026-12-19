@@ -317,6 +317,32 @@ export class SyncPlayEngine {
     };
   }
 
+  /**
+   * Freeze the active timeline while the group is Waiting/Paused/Idle so drift
+   * checks cannot extrapolate against a stale pre-buffer or pre-seek anchor.
+   */
+  suspendTimeline(): void {
+    if (!this.timeline.isPlaying) return;
+    this.timeline = {
+      ...this.timeline,
+      isPlaying: false,
+    };
+  }
+
+  /**
+   * Re-anchor a suspended timeline to the current local position when Jellyfin
+   * transitions Waiting -> Playing (Reason: Ready) without a separate Unpause.
+   */
+  resumeTimelineAt(positionSec: number, localNowMs: number): void {
+    if (this.timeline.isPlaying) return;
+    this.timeline = {
+      ...this.timeline,
+      isPlaying: true,
+      anchorPositionTicks: secondsToTicks(positionSec),
+      anchorWhenServerMs: localToServerMs(localNowMs, this.serverTimeOffsetMs),
+    };
+  }
+
   applyCommand(cmd: SyncPlayServerCommand, localNowMs: number): ScheduledCommandPlan {
     const plan = planSyncPlayCommand(cmd, localNowMs, this.serverTimeOffsetMs);
     const whenServerMs = Number.isFinite(Date.parse(cmd.When))

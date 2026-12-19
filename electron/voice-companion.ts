@@ -63,6 +63,9 @@ export class VoiceCompanionController extends EventEmitter {
       }
       return;
     }
+    if (action.type === 'sub-cycle') {
+      return;
+    }
     this.emit('hotkey-action', action);
   };
 

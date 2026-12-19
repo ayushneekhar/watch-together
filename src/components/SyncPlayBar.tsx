@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { formatDuration } from '../../shared/format';
 import { formatMpvHudShortcutLegend } from '../../shared/mpv-hud';
+import { dedupeStreamSubtitleTracks } from '../../shared/subtitle-tracks';
 import { formatDisplayName, getRoomLocalCopyBadge } from '../../shared/syncplay-enrichment';
 import type { DownloadEntry, MpvTrack, PlayerState, SyncPlayState } from '../../shared/types';
 import { VOICE_REACTIONS } from '../../shared/voice';
@@ -113,12 +114,16 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
   if (!player.running && !syncPlay.inGroup) return null;
 
   const audioTracks = player.tracks.filter((t) => t.type === 'audio');
-  const subTracks = player.tracks.filter((t) => t.type === 'sub');
+  const rawSubTracks = player.tracks.filter((t) => t.type === 'sub');
+  const subTracks =
+    player.sourceMode === 'stream'
+      ? dedupeStreamSubtitleTracks(rawSubTracks, player.activeSubId)
+      : rawSubTracks;
   const activeAudioTrack =
     audioTracks.find((t) => t.id === player.activeAudioId) ?? audioTracks.find((t) => t.selected);
   const activeSubTrack =
     player.activeSubId != null
-      ? subTracks.find((t) => t.id === player.activeSubId)
+      ? rawSubTracks.find((t) => t.id === player.activeSubId)
       : undefined;
 
   const audioCode = formatShortTrackCode(activeAudioTrack, audioTracks.length > 0 ? 'AUD' : 'Off');

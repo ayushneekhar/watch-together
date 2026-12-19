@@ -78,6 +78,76 @@ export interface MpvOpenOptions {
   externalSubtitles?: string[];
 }
 
+/**
+ * Build mpv CLI arguments for `MpvController.open()`.
+ * Exported for unit tests so stream cache tuning and HUD script options stay verified.
+ */
+export function buildMpvOpenArgs(
+  opts: MpvOpenOptions,
+  extra: {
+    ipcPath: string;
+    headless?: boolean;
+    hudScript?: string | null;
+    exists?: (p: string) => boolean;
+  },
+): { args: string[]; externalSubs: string[] } {
+  const args: string[] = [
+    `--input-ipc-server=${extra.ipcPath}`,
+    '--idle=no',
+    '--keep-open=no',
+    '--osc=yes',
+    '--osd-level=1',
+    // Watch Together passes every subtitle explicitly; mpv's own `<stem>.*.srt` sidecar
+    // auto-loading would duplicate the downloaded/linked subtitles.
+    '--sub-auto=no',
+    `--title=Watch Together — ${opts.title}`,
+  ];
+
+  if (extra.headless) {
+    args.push('--vo=null', '--ao=null', '--force-window=no', '--no-terminal');
+  } else {
+    args.push('--force-window=yes', '--hwdec=auto-safe');
+  }
+
+  if (opts.sourceMode === 'stream') {
+    // Tune mpv's HTTP demuxer cache for WAN/Tailscale streaming:
+    // - Wait for 3s of buffer before exiting paused-for-cache (default 1s resumes at 0.4–0.9s
+    //   and immediately re-stalls on tiny jitter or sync adjustments).
+    // - Cap forward readahead to 120s / 64MiB (default 1000h / 150MiB blasts 18+ minutes at
+    //   wire speed after any seek, saturating Tailscale and spiking WS RTT to ~200ms).
+    // - Keep 32MiB backward cache so small backward SyncPlay seeks stay in RAM without an
+    //   HTTP range reset.
+    args.push(
+      '--cache=yes',
+      '--cache-pause-wait=3',
+      '--cache-secs=120',
+      '--demuxer-max-bytes=64MiB',
+      '--demuxer-max-back-bytes=32MiB',
+    );
+  }
+
+  if (opts.startSec && opts.startSec > 0.5) {
+    args.push(`--start=${opts.startSec.toFixed(2)}`);
+  }
+  if (opts.startPaused) {
+    args.push('--pause');
+  }
+  const externalSubs = dedupeExternalSubtitlePaths(opts.externalSubtitles || [], extra.exists);
+  for (const sub of externalSubs) {
+    args.push(`--sub-file=${sub}`);
+  }
+  if (extra.hudScript) {
+    args.push(`--script=${extra.hudScript}`);
+    if (opts.sourceMode === 'stream') {
+      // Tell watch-together-hud.lua to route j/J subtitle cycling through Watch Together
+      // so embedded text tracks are loaded externally instead of flushing the video cache.
+      args.push('--script-opts=wt-stream=1');
+    }
+  }
+  args.push(opts.source);
+  return { args, externalSubs };
+}
+
 export function locateMpvBinary(resourcesPath?: string): string | null {
   const candidates: string[] = [];
 
@@ -278,39 +348,12 @@ export class MpvController extends EventEmitter {
     }
 
     const headless = process.env.WT_MPV_HEADLESS === '1';
-    const args: string[] = [
-      `--input-ipc-server=${this.ipcPath}`,
-      '--idle=no',
-      '--keep-open=no',
-      '--osc=yes',
-      '--osd-level=1',
-      // Watch Together passes every subtitle explicitly; mpv's own `<stem>.*.srt` sidecar
-      // auto-loading would duplicate the downloaded/linked subtitles.
-      '--sub-auto=no',
-      `--title=Watch Together — ${opts.title}`,
-    ];
-
-    if (headless) {
-      args.push('--vo=null', '--ao=null', '--force-window=no', '--no-terminal');
-    } else {
-      args.push('--force-window=yes', '--hwdec=auto-safe');
-    }
-
-    if (opts.startSec && opts.startSec > 0.5) {
-      args.push(`--start=${opts.startSec.toFixed(2)}`);
-    }
-    if (opts.startPaused) {
-      args.push('--pause');
-    }
-    const externalSubs = dedupeExternalSubtitlePaths(opts.externalSubtitles || []);
-    for (const sub of externalSubs) {
-      args.push(`--sub-file=${sub}`);
-    }
     const hudScript = locateHudScript(this.resourcesPath);
-    if (hudScript) {
-      args.push(`--script=${hudScript}`);
-    }
-    args.push(opts.source);
+    const { args, externalSubs } = buildMpvOpenArgs(opts, {
+      ipcPath: this.ipcPath,
+      headless,
+      hudScript,
+    });
 
     this.fileLoaded = false;
     this.ended = false;
@@ -944,6 +987,22 @@ export class MpvController extends EventEmitter {
       this.emitState(true);
       // Fires for SyncPlayBar picks, mpv's `j` key and our own remote switches alike
       if (prev !== this.state.activeSubId) {
+        const track =
+          this.state.activeSubId !== null
+            ? this.state.tracks.find((t) => t.type === 'sub' && t.id === this.state.activeSubId)
+            : undefined;
+        this.telemetry?.log('mpv', 'mpv.sub_change', {
+          sid: this.state.activeSubId,
+          prevSid: prev,
+          external: track ? Boolean(track.external) : undefined,
+          codec: track?.codec,
+          lang: track?.lang,
+          sourceMode: this.state.sourceMode,
+          cacheSec:
+            this.demuxerCacheDuration !== null
+              ? Math.round(this.demuxerCacheDuration * 10) / 10
+              : undefined,
+        });
         this.emit('sub-track-changed', this.state.activeSubId);
       }
     } else if (name === 'volume' && typeof data === 'number' && Number.isFinite(data)) {

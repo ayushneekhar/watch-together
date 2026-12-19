@@ -45,7 +45,8 @@ export type MpvHudAction =
   | { type: 'ptt-down' }
   | { type: 'ptt-up' }
   | { type: 'voice-vol-delta'; deltaPct: number }
-  | { type: 'reaction'; slot: 1 | 2 | 3 | 4 | 5 };
+  | { type: 'reaction'; slot: 1 | 2 | 3 | 4 | 5 }
+  | { type: 'sub-cycle'; direction: 'next' | 'prev' };
 
 export interface MpvHudShortcutSpec {
   id: 'mic-toggle' | 'ptt' | 'voice-vol' | 'reactions';
@@ -154,6 +155,11 @@ export function parseMpvHudClientMessage(args: unknown): MpvHudAction | null {
         return null;
       }
       return { type: 'reaction', slot: parsed as VoiceReactionPreset['slot'] };
+    }
+    case 'sub-cycle': {
+      const dir = args[2];
+      if (dir !== 'next' && dir !== 'prev') return null;
+      return { type: 'sub-cycle', direction: dir };
     }
     default:
       return null;

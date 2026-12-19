@@ -521,6 +521,18 @@ for slot = 1, 5 do
     end)
 end
 
+-- When streaming over HTTP (wt-stream=1), route j/J subtitle cycling through Watch Together
+-- so embedded text subtitles are extracted externally instead of triggering mpv's demuxer
+-- refresh seek (which flushes the entire forward video cache).
+if mp.get_opt("wt-stream") == "1" then
+    mp.add_forced_key_binding("j", "wt-sub-cycle-next", function()
+        emit_action("sub-cycle", "next")
+    end)
+    mp.add_forced_key_binding("J", "wt-sub-cycle-prev", function()
+        emit_action("sub-cycle", "prev")
+    end)
+end
+
 mp.observe_property("osd-dimensions", "native", function()
     if voice_state.active or active_toast or #reactions > 0 then
         render_hud()
