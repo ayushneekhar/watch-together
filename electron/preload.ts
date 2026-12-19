@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { MpvHudAction } from '../shared/mpv-hud';
+import type { TelemetryCategory } from '../shared/telemetry';
 import type {
   AuthSession,
   DownloadEntry,
@@ -111,6 +112,11 @@ const api: WatchTogetherApi = {
     reconnect: () => ipcRenderer.invoke('tailscale:reconnect'),
     openGui: () => ipcRenderer.invoke('tailscale:openGui'),
     openAuthUrl: (url) => ipcRenderer.invoke('tailscale:openAuthUrl', url),
+  },
+  telemetry: {
+    log: (cat: TelemetryCategory, ev: string, data?: Record<string, unknown>) => {
+      ipcRenderer.send('telemetry:log', { cat, ev, data });
+    },
   },
   platform: process.platform,
 };

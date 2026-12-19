@@ -4,6 +4,7 @@ import type {
   MpvHudToast,
   MpvHudVoiceState,
 } from './mpv-hud';
+import type { TelemetryCategory } from './telemetry';
 import type { VoiceConnectionConfig } from './voice';
 
 export const TICKS_PER_SECOND = 10_000_000;
@@ -524,6 +525,9 @@ export interface WatchTogetherApi {
     reconnect: () => Promise<TailscaleActionResult>;
     openGui: () => Promise<{ ok: boolean; error?: string }>;
     openAuthUrl: (url: string) => Promise<{ ok: boolean; error?: string }>;
+  };
+  telemetry: {
+    log: (cat: TelemetryCategory, ev: string, data?: Record<string, unknown>) => void;
   };
   platform: string;
 }

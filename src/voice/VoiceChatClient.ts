@@ -1,3 +1,4 @@
+import type { TelemetryCategory } from '../../shared/telemetry';
 import {
   buildVoiceRoomsUrl,
   buildVoiceWsUrl,
@@ -138,6 +139,20 @@ export async function fetchVoiceRoomPeers(
   }
 }
 
+function logVoiceTelemetry(
+  ev: string,
+  data?: Record<string, unknown>,
+  cat: TelemetryCategory = 'voice',
+): void {
+  if (typeof window === 'undefined') return;
+  const api = (window as unknown as {
+    watchTogether?: {
+      telemetry?: { log: (c: TelemetryCategory, e: string, d?: Record<string, unknown>) => void };
+    };
+  }).watchTogether;
+  api?.telemetry?.log(cat, ev, data);
+}
+
 export class VoiceChatClient {
   private readonly listeners = new Set<(state: VoiceClientState) => void>();
   private readonly reactionListeners = new Set<(event: VoiceReactionEvent) => void>();
@@ -250,6 +265,7 @@ export class VoiceChatClient {
     this.speaking = false;
     this.pttActive = false;
     this.error = null;
+    logVoiceTelemetry('voice.join', { roomId: opts.roomId });
     this.emit();
 
     try {
@@ -273,12 +289,15 @@ export class VoiceChatClient {
       this.selfPeerId = null;
       this.speaking = false;
       this.error = msg;
+      logVoiceTelemetry('voice.join_error', { roomId: opts.roomId, error: msg });
       this.emit();
       throw err;
     }
   }
 
   leave(errorMessage: string | null = null): void {
+    const prevStatus = this.status;
+    const prevRoomId = this.roomId;
     this.generation++;
     this.teardownResources();
     this.status = errorMessage ? 'error' : 'idle';
@@ -288,10 +307,17 @@ export class VoiceChatClient {
     this.speaking = false;
     this.pttActive = false;
     this.error = errorMessage;
+    if (prevStatus === 'connected' || prevStatus === 'connecting') {
+      logVoiceTelemetry('voice.leave', {
+        roomId: prevRoomId,
+        reason: errorMessage || 'user_or_cleanup',
+      });
+    }
     this.emit();
   }
 
   setMuted(muted: boolean): void {
+    const prevMuted = this.muted;
     this.pttActive = false;
     this.muted = muted;
     if (this.localStream) {
@@ -302,6 +328,9 @@ export class VoiceChatClient {
     if (muted) {
       this.speaking = false;
       this.lastLocalSpeechAt = 0;
+    }
+    if (prevMuted !== muted && this.status === 'connected') {
+      logVoiceTelemetry('voice.mute', { muted, roomId: this.roomId });
     }
     this.sendLocalState(true);
     this.emit();
@@ -650,11 +679,18 @@ export class VoiceChatClient {
 
       ws.onerror = () => {
         if (gen !== this.generation) return;
+        logVoiceTelemetry('voice.ws_error', { roomId: this.roomId, settled });
         failInitial(new Error('Could not connect to voice server'));
       };
 
       ws.onclose = (event) => {
         if (gen !== this.generation) return;
+        logVoiceTelemetry('voice.ws_close', {
+          roomId: this.roomId,
+          code: event.code,
+          reason: event.reason || undefined,
+          wasConnected: settled,
+        });
         if (!settled) {
           const reason = event.reason || `Voice server closed connection (${event.code})`;
           failInitial(new Error(reason));
@@ -684,6 +720,10 @@ export class VoiceChatClient {
         this.roomId = msg.roomId;
         this.status = 'connected';
         this.error = null;
+        logVoiceTelemetry('voice.connected', {
+          roomId: msg.roomId,
+          peerCount: msg.peers.length,
+        });
         this.emit();
 
         if (this.muted) {
@@ -819,7 +859,23 @@ export class VoiceChatClient {
     pc.onconnectionstatechange = () => {
       if (gen !== this.generation) return;
       runtime.connectionState = pc.connectionState;
+      logVoiceTelemetry('voice.conn_state', {
+        peerId: peerInfo.peerId,
+        peerUser: peerInfo.userName,
+        state: pc.connectionState,
+        iceState: pc.iceConnectionState,
+      });
       this.emit();
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      if (gen !== this.generation) return;
+      logVoiceTelemetry('voice.ice_state', {
+        peerId: peerInfo.peerId,
+        peerUser: peerInfo.userName,
+        iceState: pc.iceConnectionState,
+        connState: pc.connectionState,
+      });
     };
 
     this.peers.set(peerInfo.peerId, runtime);

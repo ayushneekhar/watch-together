@@ -35,6 +35,7 @@ import type {
 } from '../shared/types';
 import type { JellyfinClient } from './jellyfin';
 import type { AppStorage } from './storage';
+import type { TelemetryLogger } from './telemetry';
 
 const MAX_RETRIES = 6;
 /** How many Drive "virus scan" confirmation pages we follow before giving up on Drive. */
@@ -53,6 +54,7 @@ export class DownloadManager extends EventEmitter {
   private syncingDirtyProgress = false;
   private runningSmartPass = false;
   private lastEmitMs = 0;
+  private telemetry: TelemetryLogger | null = null;
 
   constructor(
     private readonly storage: AppStorage,
@@ -60,6 +62,10 @@ export class DownloadManager extends EventEmitter {
   ) {
     super();
     this.loadFromDisk();
+  }
+
+  setTelemetry(telemetry: TelemetryLogger | null): void {
+    this.telemetry = telemetry;
   }
 
   private loadFromDisk(): void {
@@ -551,6 +557,11 @@ export class DownloadManager extends EventEmitter {
     };
 
     this.entries.set(entry.id, entry);
+    this.telemetry?.log('ui', 'ui.download_start', {
+      itemId: entry.itemId,
+      title: entry.title,
+      quality: entry.quality,
+    });
     this.persistAndEmit(true);
     this.pumpQueue();
     return entry;
@@ -944,6 +955,14 @@ export class DownloadManager extends EventEmitter {
       entry.updatedAt = Date.now();
       entry.error = undefined;
       this.retryCounts.delete(entry.id);
+      this.telemetry?.log('ui', 'ui.download_done', {
+        itemId: entry.itemId,
+        title: entry.title,
+        quality: entry.quality,
+        source: entry.downloadSource,
+        sizeBytes: entry.totalBytes || entry.downloadedBytes,
+        durationSec: Math.round((entry.completedAt - entry.createdAt) / 1000),
+      });
       this.persistAndEmit(true);
     } catch (err) {
       if (entry.status === 'paused' || entry.status === 'cancelled' || controller.signal.aborted) {
@@ -954,6 +973,15 @@ export class DownloadManager extends EventEmitter {
       }
       const message = err instanceof Error ? err.message : String(err);
       const attempt = (this.retryCounts.get(entry.id) || 0) + 1;
+      this.telemetry?.log('ui', 'ui.download_fail', {
+        itemId: entry.itemId,
+        title: entry.title,
+        quality: entry.quality,
+        source: entry.downloadSource,
+        attempt,
+        willRetry: attempt <= MAX_RETRIES,
+        error: message,
+      });
       if (attempt <= MAX_RETRIES) {
         this.retryCounts.set(entry.id, attempt);
         const delayMs = Math.min(30_000, 2000 * Math.pow(2, attempt - 1));

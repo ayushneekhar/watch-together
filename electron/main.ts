@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, safeStorage, session, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, powerMonitor, safeStorage, session, shell } from 'electron';
 import { autoUpdater } from 'electron-updater';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -10,6 +10,7 @@ import type {
   MpvHudToast,
   MpvHudVoiceState,
 } from '../shared/mpv-hud';
+import { isValidTelemetryCategory } from '../shared/telemetry';
 import { normalizeVoiceDeviceName, type VoiceConnectionConfig } from '../shared/voice';
 import type {
   AppSettings,
@@ -28,6 +29,7 @@ import { SeerrClient } from './seerr';
 import { AppStorage } from './storage';
 import { SyncPlayManager } from './syncplay';
 import { isAllowedTailscaleAuthUrl, TailscaleService } from './tailscale';
+import { PcHealthMonitor, TelemetryLogger } from './telemetry';
 import { VoiceCompanionController } from './voice-companion';
 
 let mainWindow: BrowserWindow | null = null;
@@ -39,6 +41,8 @@ let mpv: MpvController;
 let syncPlay: SyncPlayManager;
 let tailscale: TailscaleService;
 let voiceCompanion: VoiceCompanionController;
+let telemetry: TelemetryLogger;
+let pcHealth: PcHealthMonitor;
 
 let currentSession: AuthSession | null = null;
 let updateState: UpdateState = { status: 'idle' };
@@ -97,6 +101,7 @@ function startOfflineReconnectTimer(): void {
 
 function setCurrentSession(next: AuthSession | null, notifyRenderer = false): void {
   currentSession = next;
+  telemetry?.setUser(next?.username ?? null);
   if (notifyRenderer) {
     sendToRenderer('auth:session', next);
   }
@@ -233,6 +238,7 @@ async function restoreSession(): Promise<AuthSession | null> {
       seerrConnected: false,
       canDownload: me.canDownload,
     };
+    telemetry?.setUser(me.username);
     syncPlay.start();
     downloads.resumePendingOnStartup();
     return currentSession;
@@ -389,13 +395,18 @@ function registerIpcHandlers(): void {
         canDownload: jfAuth.canDownload,
         offline: false,
       };
+      telemetry?.setUser(jfAuth.username);
+      telemetry?.log('ui', 'ui.login', { serverName: jfAuth.serverName, seerrConnected });
 
       startOnlineServices();
+      void telemetry?.notifyOnline().catch(() => {});
       return currentSession;
     },
   );
 
   ipcMain.handle('auth:logout', async () => {
+    telemetry?.log('ui', 'ui.logout');
+    await telemetry?.flush({ force: true, timeoutMs: 1500 }).catch(() => {});
     stopOfflineReconnectTimer();
     stopSmartDownloadsTimer();
     await syncPlay.stop();
@@ -549,49 +560,97 @@ function registerIpcHandlers(): void {
   ipcMain.handle('player:getState', () => mpv.getState());
   ipcMain.handle(
     'player:playSolo',
-    (_evt, payload: { itemId: string; allowStreamFallback?: boolean }) =>
-      syncPlay.playSolo(payload.itemId, payload.allowStreamFallback),
+    (_evt, payload: { itemId: string; allowStreamFallback?: boolean }) => {
+      telemetry?.log('ui', 'ui.play_solo', {
+        itemId: payload.itemId,
+        allowStreamFallback: Boolean(payload.allowStreamFallback),
+      });
+      return syncPlay.playSolo(payload.itemId, payload.allowStreamFallback);
+    },
   );
   ipcMain.handle('player:togglePause', async () => {
     const p = mpv.getState();
-    if (syncPlay.getState().inGroup) {
+    const inGroup = syncPlay.getState().inGroup;
+    telemetry?.log('ui', 'ui.toggle_pause', {
+      wasPaused: p.paused,
+      inGroup,
+      posSec: Math.round(p.positionSec * 10) / 10,
+    });
+    if (inGroup) {
       if (p.paused) await syncPlay.unpause();
       else await syncPlay.pause();
     } else {
       await mpv.setPause(!p.paused, false);
     }
   });
-  ipcMain.handle('player:seek', (_evt, positionSec: number) => syncPlay.seek(positionSec));
+  ipcMain.handle('player:seek', (_evt, positionSec: number) => {
+    telemetry?.log('ui', 'ui.seek', { targetSec: Math.round(positionSec * 10) / 10 });
+    return syncPlay.seek(positionSec);
+  });
   ipcMain.handle('player:setAudioTrack', (_evt, trackId: number) => mpv.setAudioTrack(trackId));
   ipcMain.handle('player:setSubTrack', (_evt, trackId: number | 'no') => mpv.setSubTrack(trackId));
-  ipcMain.handle('player:stop', () => syncPlay.stopPlayer());
+  ipcMain.handle('player:stop', () => {
+    const p = mpv.getState();
+    telemetry?.log('ui', 'ui.stop_player', {
+      itemId: p.itemId,
+      inGroup: syncPlay.getState().inGroup,
+      posSec: Math.round(p.positionSec * 10) / 10,
+    });
+    return syncPlay.stopPlayer();
+  });
 
   // SyncPlay
   ipcMain.handle('syncPlay:getState', () => syncPlay.getState());
   ipcMain.handle('syncPlay:refreshGroups', () => syncPlay.refreshGroups());
   ipcMain.handle(
     'syncPlay:watchTogether',
-    (_evt, payload: { itemId: string; allowStreamFallback?: boolean; groupId?: string }) =>
-      syncPlay.watchTogether(payload),
+    (_evt, payload: { itemId: string; allowStreamFallback?: boolean; groupId?: string }) => {
+      telemetry?.log('ui', 'ui.syncplay_watch_together', {
+        itemId: payload.itemId,
+        groupId: payload.groupId,
+        allowStreamFallback: Boolean(payload.allowStreamFallback),
+      });
+      return syncPlay.watchTogether(payload);
+    },
   );
   ipcMain.handle(
     'syncPlay:joinGroup',
-    (_evt, payload: { groupId: string; allowStreamFallback?: boolean }) =>
-      syncPlay.joinGroup(payload.groupId, payload.allowStreamFallback),
+    (_evt, payload: { groupId: string; allowStreamFallback?: boolean }) => {
+      telemetry?.log('ui', 'ui.syncplay_join', {
+        groupId: payload.groupId,
+        allowStreamFallback: Boolean(payload.allowStreamFallback),
+      });
+      return syncPlay.joinGroup(payload.groupId, payload.allowStreamFallback);
+    },
   );
-  ipcMain.handle('syncPlay:confirmStreamFallback', (_evt, itemId: string) =>
-    syncPlay.confirmStreamFallback(itemId),
-  );
-  ipcMain.handle('syncPlay:confirmLinkedLocal', (_evt, itemId: string) =>
-    syncPlay.confirmLinkedLocal(itemId),
-  );
-  ipcMain.handle('syncPlay:dismissMissingDownloadPrompt', () =>
-    syncPlay.dismissMissingDownloadPrompt(),
-  );
-  ipcMain.handle('syncPlay:leaveGroup', () => syncPlay.leaveGroup());
-  ipcMain.handle('syncPlay:pause', () => syncPlay.pause());
-  ipcMain.handle('syncPlay:unpause', () => syncPlay.unpause());
-  ipcMain.handle('syncPlay:seek', (_evt, positionSec: number) => syncPlay.seek(positionSec));
+  ipcMain.handle('syncPlay:confirmStreamFallback', (_evt, itemId: string) => {
+    telemetry?.log('ui', 'ui.syncplay_confirm_stream', { itemId });
+    return syncPlay.confirmStreamFallback(itemId);
+  });
+  ipcMain.handle('syncPlay:confirmLinkedLocal', (_evt, itemId: string) => {
+    telemetry?.log('ui', 'ui.syncplay_confirm_local', { itemId });
+    return syncPlay.confirmLinkedLocal(itemId);
+  });
+  ipcMain.handle('syncPlay:dismissMissingDownloadPrompt', () => {
+    telemetry?.log('ui', 'ui.syncplay_dismiss_missing_dl');
+    return syncPlay.dismissMissingDownloadPrompt();
+  });
+  ipcMain.handle('syncPlay:leaveGroup', () => {
+    telemetry?.log('ui', 'ui.syncplay_leave', { groupId: syncPlay.getState().groupId });
+    return syncPlay.leaveGroup();
+  });
+  ipcMain.handle('syncPlay:pause', () => {
+    telemetry?.log('ui', 'ui.syncplay_pause');
+    return syncPlay.pause();
+  });
+  ipcMain.handle('syncPlay:unpause', () => {
+    telemetry?.log('ui', 'ui.syncplay_unpause');
+    return syncPlay.unpause();
+  });
+  ipcMain.handle('syncPlay:seek', (_evt, positionSec: number) => {
+    telemetry?.log('ui', 'ui.syncplay_seek', { targetSec: Math.round(positionSec * 10) / 10 });
+    return syncPlay.seek(positionSec);
+  });
 
   // Auto-updater
   ipcMain.handle('updates:getState', () => updateState);
@@ -672,6 +731,23 @@ function registerIpcHandlers(): void {
     await shell.openExternal(url);
     return { ok: true };
   });
+
+  // Diagnostic telemetry from renderer (fire-and-forget)
+  ipcMain.on(
+    'telemetry:log',
+    (
+      _evt,
+      payload: { cat?: unknown; ev?: unknown; data?: Record<string, unknown> } | undefined,
+    ) => {
+      if (!payload || !isValidTelemetryCategory(payload.cat) || typeof payload.ev !== 'string') {
+        return;
+      }
+      telemetry?.log(payload.cat, payload.ev, payload.data);
+      if (payload.cat === 'net' && payload.ev === 'os.online') {
+        void telemetry?.notifyOnline().catch(() => {});
+      }
+    },
+  );
 }
 
 function createWindow(): void {
@@ -730,21 +806,74 @@ if (!gotLock) {
   void app.whenReady().then(() => {
     const userDataDir = process.env.WT_USER_DATA_DIR || app.getPath('userData');
     storage = new AppStorage(userDataDir, safeStorage);
+    const cachedSecrets = storage.getSecrets();
+    telemetry = new TelemetryLogger({
+      logsDir: path.join(userDataDir, 'logs'),
+      appVersion: app.getVersion(),
+      user: cachedSecrets.username || 'anonymous',
+      getUploadConfig: () => {
+        const settings = storage.getSettings();
+        const secrets = storage.getSecrets();
+        const token = process.env.WT_TEST_TOKEN || secrets.jellyfinToken || null;
+        if (!settings.transcoderUrl || !token) return null;
+        return { transcoderUrl: settings.transcoderUrl, token };
+      },
+    });
+    telemetry.log('ui', 'app.start', {
+      platform: process.platform,
+      arch: process.arch,
+      electron: process.versions.electron,
+    });
+
     jellyfin = new JellyfinClient();
+    jellyfin.setTelemetry(telemetry);
     seerr = new SeerrClient();
     downloads = new DownloadManager(storage, jellyfin);
+    downloads.setTelemetry(telemetry);
     mpv = new MpvController(process.resourcesPath);
+    mpv.setTelemetry(telemetry);
+    pcHealth = new PcHealthMonitor(telemetry, () => mpv.getHealthSnapshot(), 15_000);
     voiceCompanion = new VoiceCompanionController(mpv, {
       autoDuckEnabled: storage.getSettings().voiceAutoDuck,
     });
     syncPlay = new SyncPlayManager(jellyfin, mpv, downloads, storage);
+    syncPlay.setTelemetry(telemetry);
     tailscale = new TailscaleService();
+
+    jellyfin.on('ws-state', (connected: boolean) => {
+      if (connected) {
+        void telemetry.notifyOnline().catch(() => {});
+      }
+    });
+
+    powerMonitor.on('suspend', () => {
+      telemetry.log('net', 'power.suspend');
+    });
+    powerMonitor.on('resume', () => {
+      telemetry.log('net', 'power.resume');
+      void telemetry.notifyOnline().catch(() => {});
+    });
+    powerMonitor.on('lock-screen', () => {
+      telemetry.log('net', 'power.lock');
+    });
+    powerMonitor.on('unlock-screen', () => {
+      telemetry.log('net', 'power.unlock');
+      void telemetry.notifyOnline().catch(() => {});
+    });
 
     downloads.on('updated', (entries: DownloadEntry[]) => {
       sendToRenderer('downloads:updated', entries);
     });
     mpv.on('state', (state: PlayerState) => {
+      if (state.running) {
+        pcHealth.start();
+      } else {
+        pcHealth.stop();
+      }
       sendToRenderer('player:state', state);
+    });
+    mpv.on('exit', () => {
+      pcHealth.stop();
     });
     syncPlay.on('state', (state: SyncPlayState) => {
       sendToRenderer('syncPlay:state', state);
@@ -795,11 +924,15 @@ if (!gotLock) {
     e.preventDefault();
     stopOfflineReconnectTimer();
     stopSmartDownloadsTimer();
+    pcHealth?.stop();
     voiceCompanion?.dispose();
     downloads?.shutdown();
-    void (syncPlay ? syncPlay.stop() : Promise.resolve()).finally(() => {
-      app.exit(0);
-    });
+    telemetry?.log('ui', 'app.quit');
+    void (syncPlay ? syncPlay.stop() : Promise.resolve())
+      .finally(() => (telemetry ? telemetry.shutdown(2_000) : Promise.resolve()))
+      .finally(() => {
+        app.exit(0);
+      });
   });
 
   app.on('window-all-closed', () => {

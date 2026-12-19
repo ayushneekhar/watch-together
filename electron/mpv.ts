@@ -14,6 +14,7 @@ import {
   type MpvHudVoiceState,
 } from '../shared/mpv-hud';
 import type { MpvTrack, PlayerState } from '../shared/types';
+import type { MpvHealthSnapshot, TelemetryLogger } from './telemetry';
 
 interface MpvIpcMessage {
   event?: string;
@@ -176,11 +177,42 @@ export class MpvController extends EventEmitter {
   private decoding = false;
   private readyResolvers: Array<() => void> = [];
   private lastStateEmitMs = 0;
+  private telemetry: TelemetryLogger | null = null;
+  private openStartMs = 0;
+  private cacheBufferingState: number | null = null;
+  private demuxerCacheDuration: number | null = null;
+  private frameDropCount = 0;
+  private voDelayedFrameCount = 0;
+  private lastLoggedFrameDropCount = 0;
+  private lastLoggedVoDelayedCount = 0;
+  private lastFrameDropLogMs = 0;
+  private lastCacheBufLogMs = 0;
+  private lastCacheLowLogMs = 0;
+  private lastStderrLogMs = 0;
+  private eofLogged = false;
 
   constructor(private readonly resourcesPath?: string) {
     super();
     this.mpvPath = locateMpvBinary(resourcesPath);
     this.state = this.createIdleState();
+  }
+
+  setTelemetry(telemetry: TelemetryLogger | null): void {
+    this.telemetry = telemetry;
+  }
+
+  getHealthSnapshot(): MpvHealthSnapshot | null {
+    if (!this.isRunning()) return null;
+    return {
+      posSec: this.state.positionSec,
+      paused: this.state.paused,
+      buffering: this.state.buffering,
+      sourceMode: this.state.sourceMode,
+      demuxerCacheSec: this.demuxerCacheDuration,
+      cacheBufferingPct: this.cacheBufferingState,
+      frameDropCount: this.frameDropCount,
+      voDelayedFrameCount: this.voDelayedFrameCount,
+    };
   }
 
   private createIdleState(): PlayerState {
@@ -270,7 +302,8 @@ export class MpvController extends EventEmitter {
     if (opts.startPaused) {
       args.push('--pause');
     }
-    for (const sub of dedupeExternalSubtitlePaths(opts.externalSubtitles || [])) {
+    const externalSubs = dedupeExternalSubtitlePaths(opts.externalSubtitles || []);
+    for (const sub of externalSubs) {
       args.push(`--sub-file=${sub}`);
     }
     const hudScript = locateHudScript(this.resourcesPath);
@@ -284,6 +317,18 @@ export class MpvController extends EventEmitter {
     this.decoding = true;
     this.lineBuffer = '';
     this.readyResolvers = [];
+    this.openStartMs = performance.now();
+    this.cacheBufferingState = null;
+    this.demuxerCacheDuration = null;
+    this.frameDropCount = 0;
+    this.voDelayedFrameCount = 0;
+    this.lastLoggedFrameDropCount = 0;
+    this.lastLoggedVoDelayedCount = 0;
+    this.lastFrameDropLogMs = 0;
+    this.lastCacheBufLogMs = 0;
+    this.lastCacheLowLogMs = 0;
+    this.lastStderrLogMs = 0;
+    this.eofLogged = false;
     this.remoteSuppressUntilMs = Date.now() + 2000;
     this.expectedRemotePause = Boolean(opts.startPaused);
     this.expectedRemoteSeekSec = opts.startSec ?? 0;
@@ -301,6 +346,16 @@ export class MpvController extends EventEmitter {
     };
     this.emitState(true);
 
+    this.telemetry?.log('mpv', 'mpv.spawn', {
+      itemId: opts.itemId,
+      title: opts.title,
+      sourceMode: opts.sourceMode,
+      startSec: Math.round((opts.startSec ?? 0) * 10) / 10,
+      startPaused: Boolean(opts.startPaused),
+      subCount: externalSubs.length,
+      hasHud: Boolean(hudScript),
+    });
+
     const proc = spawn(bin, args, {
       stdio: ['ignore', 'ignore', 'pipe'],
       windowsHide: headless,
@@ -309,7 +364,31 @@ export class MpvController extends EventEmitter {
 
     let stderrTail = '';
     proc.stderr?.on('data', (chunk: Buffer) => {
-      stderrTail = (stderrTail + chunk.toString('utf-8')).slice(-800);
+      const text = chunk.toString('utf-8');
+      stderrTail = (stderrTail + text).slice(-800);
+      const now = Date.now();
+      if (
+        this.telemetry &&
+        now - this.lastStderrLogMs >= 2000 &&
+        /(error|warn|fail|cache|drop|timeout|reset|eof|broken|demux|ffmpeg|audio|vo)/i.test(text)
+      ) {
+        const cleaned = text.replace(/\s+/g, ' ').trim();
+        if (cleaned) {
+          this.lastStderrLogMs = now;
+          this.telemetry.log('mpv', 'mpv.stderr', {
+            itemId: this.state.itemId,
+            text: cleaned.slice(0, 240),
+          });
+        }
+      }
+    });
+
+    proc.on('error', (err: Error) => {
+      this.telemetry?.log('mpv', 'mpv.error', {
+        itemId: this.state.itemId,
+        stage: 'spawn',
+        error: err.message,
+      });
     });
 
     proc.on('exit', (code, signal) => {
@@ -318,15 +397,37 @@ export class MpvController extends EventEmitter {
       const ended = this.ended;
       const wasItemId = this.state.itemId;
       const lastPos = this.state.positionSec;
+      const frameDrops = this.frameDropCount;
+      const voDelayed = this.voDelayedFrameCount;
       this.cleanupIpc();
       this.proc = null;
       this.state = this.createIdleState();
       this.emitState(true);
+      this.telemetry?.log('mpv', 'mpv.exit', {
+        itemId: wasItemId,
+        posSec: Math.round(lastPos * 10) / 10,
+        durationSec: Math.round(durationSec * 10) / 10,
+        ended,
+        code,
+        signal,
+        frameDrops,
+        voDelayed,
+        stderr: code && code !== 0 && stderrTail.trim() ? stderrTail.trim().slice(-240) : undefined,
+      });
       this.emit('exit', { itemId: wasItemId, positionSec: lastPos, durationSec, ended, code, signal, stderr: stderrTail });
     });
 
-    await this.connectIpc(8000);
-    await this.observeProperties();
+    try {
+      await this.connectIpc(8000);
+      await this.observeProperties();
+    } catch (err) {
+      this.telemetry?.log('mpv', 'mpv.error', {
+        itemId: opts.itemId,
+        stage: 'ipc_init',
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
+    }
   }
 
   async waitUntilReady(timeoutMs = 15_000): Promise<void> {
@@ -364,12 +465,18 @@ export class MpvController extends EventEmitter {
     }
     await this.sendCommand(['set_property', 'pause', paused]);
     this.state.paused = paused;
+    this.telemetry?.log('mpv', 'mpv.pause', {
+      paused,
+      fromRemote,
+      posSec: Math.round(this.state.positionSec * 10) / 10,
+    });
     this.emitState(true);
   }
 
   async seek(positionSec: number, fromRemote = false): Promise<void> {
     if (!this.socket) return;
     const clamped = Math.max(0, positionSec);
+    const prevSec = this.state.positionSec;
     if (fromRemote) {
       this.remoteSuppressUntilMs = Math.max(this.remoteSuppressUntilMs, Date.now() + 1400);
       this.expectedRemoteSeekSec = clamped;
@@ -382,6 +489,11 @@ export class MpvController extends EventEmitter {
       throw error;
     }
     this.state.positionSec = clamped;
+    this.telemetry?.log('mpv', 'mpv.seek', {
+      targetSec: Math.round(clamped * 10) / 10,
+      prevSec: Math.round(prevSec * 10) / 10,
+      fromRemote,
+    });
     this.emitState(true);
   }
 
@@ -576,6 +688,10 @@ export class MpvController extends EventEmitter {
       'seeking',
       'eof-reached',
       'volume',
+      'cache-buffering-state',
+      'demuxer-cache-duration',
+      'frame-drop-count',
+      'vo-delayed-frame-count',
     ];
     for (let i = 0; i < props.length; i++) {
       await this.sendCommand(['observe_property', i + 1, props[i]]);
@@ -640,8 +756,17 @@ export class MpvController extends EventEmitter {
         continue;
       }
 
-      if (msg.event === 'end-file' && msg.reason === 'eof') {
-        this.ended = true;
+      if (msg.event === 'end-file') {
+        if (msg.reason === 'eof') {
+          this.ended = true;
+          this.eofLogged = true;
+        }
+        this.telemetry?.log('mpv', msg.reason === 'eof' ? 'mpv.eof' : 'mpv.end_file', {
+          itemId: this.state.itemId,
+          reason: msg.reason || 'unknown',
+          posSec: Math.round(this.state.positionSec * 10) / 10,
+          durationSec: Math.round(this.state.durationSec * 10) / 10,
+        });
       } else if (msg.event === 'playback-restart') {
         this.decoding = false;
       } else if (msg.event === 'file-loaded') {
@@ -658,6 +783,11 @@ export class MpvController extends EventEmitter {
             this.expectedRemoteSeekSec = null;
             return;
           }
+          this.telemetry?.log('mpv', 'mpv.seek', {
+            targetSec: Math.round(this.state.positionSec * 10) / 10,
+            fromRemote: false,
+            source: 'mpv_ui',
+          });
           this.emit('user-seek', this.state.positionSec);
         }, 120);
       } else if (msg.event === 'property-change') {
@@ -676,6 +806,12 @@ export class MpvController extends EventEmitter {
     this.fileLoaded = true;
     this.decoding = false;
     this.state.buffering = false;
+    this.telemetry?.log('mpv', 'mpv.file_loaded', {
+      itemId: this.state.itemId,
+      sourceMode: this.state.sourceMode,
+      durationSec: Math.round(this.state.durationSec * 10) / 10,
+      loadMs: this.openStartMs > 0 ? Math.round(performance.now() - this.openStartMs) : undefined,
+    });
     const resolvers = this.readyResolvers.splice(0);
     for (const r of resolvers) r();
     this.emit('ready');
@@ -688,6 +824,15 @@ export class MpvController extends EventEmitter {
       this.emitState(false);
     } else if (name === 'eof-reached' && data === true) {
       this.ended = true;
+      if (!this.eofLogged) {
+        this.eofLogged = true;
+        this.telemetry?.log('mpv', 'mpv.eof', {
+          itemId: this.state.itemId,
+          source: 'eof-reached',
+          posSec: Math.round(this.state.positionSec * 10) / 10,
+          durationSec: Math.round(this.state.durationSec * 10) / 10,
+        });
+      }
     } else if (name === 'seeking' && data === false) {
       this.decoding = false;
     } else if (name === 'duration' && typeof data === 'number' && Number.isFinite(data)) {
@@ -704,6 +849,12 @@ export class MpvController extends EventEmitter {
         if (now < this.remoteSuppressUntilMs || this.expectedRemotePause === data) {
           this.expectedRemotePause = null;
         } else if (this.fileLoaded) {
+          this.telemetry?.log('mpv', 'mpv.pause', {
+            paused: data,
+            fromRemote: false,
+            source: 'mpv_ui',
+            posSec: Math.round(this.state.positionSec * 10) / 10,
+          });
           this.emit('user-pause', data);
         }
       }
@@ -712,8 +863,59 @@ export class MpvController extends EventEmitter {
       this.emitState(false);
     } else if (name === 'paused-for-cache' && typeof data === 'boolean') {
       this.state.buffering = data;
+      this.telemetry?.log('mpv', 'mpv.paused_for_cache', {
+        buffering: data,
+        cacheBufPct: this.cacheBufferingState ?? undefined,
+        cacheSec:
+          this.demuxerCacheDuration !== null
+            ? Math.round(this.demuxerCacheDuration * 10) / 10
+            : undefined,
+        posSec: Math.round(this.state.positionSec * 10) / 10,
+        sourceMode: this.state.sourceMode,
+      });
       this.emitState(true);
       this.emit('buffering', data);
+    } else if (name === 'cache-buffering-state' && typeof data === 'number' && Number.isFinite(data)) {
+      this.cacheBufferingState = Math.round(data);
+      const now = Date.now();
+      if ((this.state.buffering || data < 100) && now - this.lastCacheBufLogMs >= 1000) {
+        this.lastCacheBufLogMs = now;
+        this.telemetry?.log('mpv', 'mpv.cache_buffering', {
+          pct: this.cacheBufferingState,
+          cacheSec:
+            this.demuxerCacheDuration !== null
+              ? Math.round(this.demuxerCacheDuration * 10) / 10
+              : undefined,
+          posSec: Math.round(this.state.positionSec * 10) / 10,
+        });
+      }
+    } else if (name === 'demuxer-cache-duration' && typeof data === 'number' && Number.isFinite(data)) {
+      this.demuxerCacheDuration = data;
+      const now = Date.now();
+      if (
+        this.fileLoaded &&
+        !this.state.paused &&
+        this.state.sourceMode === 'stream' &&
+        data < 2.0 &&
+        now - this.lastCacheLowLogMs >= 5000
+      ) {
+        this.lastCacheLowLogMs = now;
+        this.telemetry?.log('mpv', 'mpv.cache_low', {
+          cacheSec: Math.round(data * 100) / 100,
+          buffering: this.state.buffering,
+          posSec: Math.round(this.state.positionSec * 10) / 10,
+        });
+      }
+    } else if (name === 'frame-drop-count' && typeof data === 'number' && Number.isFinite(data)) {
+      this.frameDropCount = Math.max(0, Math.round(data));
+      this.maybeLogFrameDrops();
+    } else if (
+      name === 'vo-delayed-frame-count' &&
+      typeof data === 'number' &&
+      Number.isFinite(data)
+    ) {
+      this.voDelayedFrameCount = Math.max(0, Math.round(data));
+      this.maybeLogFrameDrops();
     } else if (name === 'track-list' && Array.isArray(data)) {
       this.state.tracks = (data as RawMpvTrack[])
         .filter((t) => t.type === 'video' || t.type === 'audio' || t.type === 'sub')
@@ -747,6 +949,27 @@ export class MpvController extends EventEmitter {
     } else if (name === 'volume' && typeof data === 'number' && Number.isFinite(data)) {
       this.state.volume = data;
       this.emit('volume-changed', data);
+    }
+  }
+
+  private maybeLogFrameDrops(): void {
+    if (!this.telemetry || !this.fileLoaded) return;
+    const now = Date.now();
+    if (now - this.lastFrameDropLogMs < 5000) return;
+    const dropDelta = this.frameDropCount - this.lastLoggedFrameDropCount;
+    const delayedDelta = this.voDelayedFrameCount - this.lastLoggedVoDelayedCount;
+    if (dropDelta >= 5 || delayedDelta >= 10) {
+      this.lastFrameDropLogMs = now;
+      this.lastLoggedFrameDropCount = this.frameDropCount;
+      this.lastLoggedVoDelayedCount = this.voDelayedFrameCount;
+      this.telemetry.log('mpv', 'mpv.frame_drops', {
+        frameDrops: this.frameDropCount,
+        dropDelta,
+        voDelayed: this.voDelayedFrameCount,
+        delayedDelta,
+        posSec: Math.round(this.state.positionSec * 10) / 10,
+        speed: this.state.speed,
+      });
     }
   }
 

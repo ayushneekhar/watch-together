@@ -249,11 +249,21 @@ export const App: React.FC = () => {
     const handleFocus = () => {
       void refreshTailscaleStatus();
     };
+    const handleOnline = () => {
+      window.watchTogether.telemetry?.log('net', 'os.online');
+    };
+    const handleOffline = () => {
+      window.watchTogether.telemetry?.log('net', 'os.offline');
+    };
     window.addEventListener('focus', handleFocus);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
 
     return () => {
       active = false;
       window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
       unsubSession();
       unsubDl();
       unsubPlayer();
@@ -935,7 +945,12 @@ export const App: React.FC = () => {
           defaultQuality={settings.defaultQuality}
           watchButtonLabel={partner.watchButtonLabel}
           refreshKey={detailRefreshKey}
-          onClose={() => setSelectedItem(null)}
+          onClose={() => {
+            window.watchTogether.telemetry?.log('ui', 'ui.close_detail', {
+              itemId: selectedItem.id,
+            });
+            setSelectedItem(null);
+          }}
           onStartDownload={handleStartDownload}
           onLinkFile={async (itemId) => {
             await handleLinkFile(itemId);

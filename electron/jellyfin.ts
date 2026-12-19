@@ -5,6 +5,7 @@ import path from 'node:path';
 import WebSocket from 'ws';
 import { reconnectDelayMs, type SyncPlayServerCommand } from '../shared/syncplay-engine';
 import type { RawJellyfinSession } from '../shared/syncplay-enrichment';
+import { sanitizeEndpointPath } from '../shared/telemetry';
 import type {
   HomeData,
   MediaItem,
@@ -13,6 +14,7 @@ import type {
   SyncPlayGroupState,
   SyncPlayQueueItem,
 } from '../shared/types';
+import type { TelemetryLogger } from './telemetry';
 
 export class JellyfinHttpError extends Error {
   constructor(
@@ -254,6 +256,11 @@ export class JellyfinClient extends EventEmitter {
   private wasConnectedOnce = false;
   public wsConnected = false;
   private cachedSpeedTest: { mbps: number; measuredAt: number } | null = null;
+  private telemetry: TelemetryLogger | null = null;
+
+  setTelemetry(telemetry: TelemetryLogger | null): void {
+    this.telemetry = telemetry;
+  }
 
   configure(opts: {
     serverUrl: string;
@@ -314,15 +321,51 @@ export class JellyfinClient extends EventEmitter {
       headers['Content-Type'] = 'application/json';
     }
 
-    const res = await fetch(`${this.serverUrl}${endpoint}`, {
-      ...init,
-      headers,
-      signal: AbortSignal.timeout(opts.timeoutMs ?? 15_000),
-    });
+    const method = (init.method || 'GET').toUpperCase();
+    const cleanEndpoint = sanitizeEndpointPath(endpoint);
+    const t0 = performance.now();
 
+    let res: Response;
+    try {
+      res = await fetch(`${this.serverUrl}${endpoint}`, {
+        ...init,
+        headers,
+        signal: AbortSignal.timeout(opts.timeoutMs ?? 15_000),
+      });
+    } catch (err) {
+      const durationMs = Math.round(performance.now() - t0);
+      this.telemetry?.log('net', 'http.error', {
+        target: 'jellyfin',
+        method,
+        endpoint: cleanEndpoint,
+        durationMs,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
+    }
+
+    const durationMs = Math.round(performance.now() - t0);
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
+      this.telemetry?.log('net', 'http.error', {
+        target: 'jellyfin',
+        method,
+        endpoint: cleanEndpoint,
+        status: res.status,
+        durationMs,
+        detail: errText.slice(0, 140) || undefined,
+      });
       throw new JellyfinHttpError(res.status, endpoint, errText.slice(0, 200));
+    }
+
+    if (durationMs > 1500) {
+      this.telemetry?.log('net', 'http.slow', {
+        target: 'jellyfin',
+        method,
+        endpoint: cleanEndpoint,
+        status: res.status,
+        durationMs,
+      });
     }
 
     if (opts.expectVoid || res.status === 204) {
@@ -791,6 +834,13 @@ export class JellyfinClient extends EventEmitter {
     const wsBase = this.serverUrl.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
     const wsUrl = `${wsBase}/socket?api_key=${encodeURIComponent(this.accessToken)}&deviceId=${encodeURIComponent(this.deviceId)}`;
 
+    const connectAttempt = this.reconnectAttempt;
+    const connectStartMs = performance.now();
+    this.telemetry?.log('ws', 'ws.connect', {
+      attempt: connectAttempt,
+      isReconnect: this.wasConnectedOnce,
+    });
+
     const ws = new WebSocket(wsUrl, {
       handshakeTimeout: 8000,
       headers: { Authorization: this.buildAuthHeader(true) },
@@ -798,28 +848,71 @@ export class JellyfinClient extends EventEmitter {
     this.ws = ws;
 
     let awaitingPong = false;
+    let pingSentAtMs = 0;
+    let lastMsgAtMs = Date.now();
+    let loggedFirstPong = false;
+    let pongSamples: number[] = [];
+
     ws.on('pong', () => {
       awaitingPong = false;
+      if (pingSentAtMs > 0) {
+        const rttMs = Math.max(0, Math.round(performance.now() - pingSentAtMs));
+        pingSentAtMs = 0;
+        pongSamples.push(rttMs);
+        const isSpike = rttMs >= 150;
+        if (!loggedFirstPong || isSpike || pongSamples.length >= 6) {
+          loggedFirstPong = true;
+          const minRttMs = Math.min(...pongSamples);
+          const maxRttMs = Math.max(...pongSamples);
+          const avgRttMs = Math.round(
+            pongSamples.reduce((sum, v) => sum + v, 0) / pongSamples.length,
+          );
+          this.telemetry?.log('ws', 'ws.pong', {
+            rttMs,
+            minRttMs,
+            maxRttMs,
+            avgRttMs,
+            samples: pongSamples.length,
+            ...(isSpike ? { spike: true } : {}),
+          });
+          pongSamples = [];
+        }
+      }
     });
     ws.on('open', () => {
+      lastMsgAtMs = Date.now();
       // A half-open Wi-Fi connection may never produce a close frame.
       if (this.heartbeat) clearInterval(this.heartbeat);
       this.heartbeat = setInterval(() => {
         if (awaitingPong) {
+          this.telemetry?.log('ws', 'ws.pong_timeout', {
+            pingAgeMs: pingSentAtMs > 0 ? Math.round(performance.now() - pingSentAtMs) : undefined,
+            sinceLastMsgMs: Date.now() - lastMsgAtMs,
+          });
           ws.terminate();
           return;
         }
         awaitingPong = true;
+        pingSentAtMs = performance.now();
         try {
           ws.ping();
-        } catch {
+        } catch (err) {
+          this.telemetry?.log('ws', 'ws.ping_error', {
+            error: err instanceof Error ? err.message : String(err),
+          });
           ws.terminate();
         }
       }, 5000);
       const isReconnect = this.wasConnectedOnce;
+      const handshakeMs = Math.round(performance.now() - connectStartMs);
       this.wasConnectedOnce = true;
       this.reconnectAttempt = 0;
       this.wsConnected = true;
+      this.telemetry?.log('ws', 'ws.open', {
+        isReconnect,
+        handshakeMs,
+        attempt: connectAttempt,
+      });
       this.emit('ws-state', true, isReconnect);
       // Report basic capabilities so Jellyfin registers this session for SyncPlay WS dispatch
       void this.postSessionCapabilities().catch(() => {});
@@ -829,6 +922,7 @@ export class JellyfinClient extends EventEmitter {
     ws.on('message', (raw) => {
       // Any server traffic proves the socket is alive even if a proxy strips pong frames
       awaitingPong = false;
+      lastMsgAtMs = Date.now();
       try {
         const msg = JSON.parse(raw.toString('utf-8')) as {
           MessageType?: string;
@@ -848,18 +942,31 @@ export class JellyfinClient extends EventEmitter {
       }
     });
 
-    ws.on('close', () => {
+    ws.on('close', (code: number, reasonBuf: Buffer) => {
       clearInterval(this.heartbeat);
       this.ws = null;
       this.clearKeepAlive();
+      const wasConnected = this.wsConnected;
       if (this.wsConnected) {
         this.wsConnected = false;
         this.emit('ws-state', false, false);
       }
+      const reason = reasonBuf ? reasonBuf.toString('utf-8').slice(0, 120) : '';
+      const nextRetryMs = this.shouldReconnect ? reconnectDelayMs(this.reconnectAttempt) : undefined;
+      this.telemetry?.log('ws', 'ws.close', {
+        code,
+        reason: reason || undefined,
+        wasConnected,
+        nextRetryMs,
+      });
       this.scheduleReconnect();
     });
 
-    ws.on('error', () => {
+    ws.on('error', (err: Error) => {
+      this.telemetry?.log('ws', 'ws.error', {
+        message: err?.message || String(err),
+        code: (err as NodeJS.ErrnoException)?.code,
+      });
       // 'close' follows and handles reconnect
     });
   }

@@ -3,9 +3,18 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { parseClientRangeHeader } from '../../shared/download-utils';
+import {
+  MAX_TELEMETRY_BATCH_EVENTS,
+  MAX_TELEMETRY_PAYLOAD_BYTES,
+} from '../../shared/telemetry';
 import { isLoopbackAddress } from '../../shared/voice';
 import { JellyfinAuthValidator } from './auth';
 import { TranscodeLruCache, type TranscodeProfile } from './cache';
+import {
+  ClientLogStore,
+  DEFAULT_CLIENT_LOGS_DIR,
+  parseSinceParam,
+} from './client-logs';
 import { DriveUploader } from './drive';
 import { TranscoderManager } from './transcoder';
 import { VoiceSignalingServer } from './voice';
@@ -25,6 +34,17 @@ const MAX_CACHE_BYTES = Number(
 const RCLONE_PATH = process.env.RCLONE_PATH || 'rclone';
 // e.g. `gdrive-lisa:WatchTogether/Transcodes`; unset = direct server downloads only
 const DRIVE_REMOTE = (process.env.DRIVE_REMOTE || '').trim();
+const CLIENT_LOGS_DIR = process.env.CLIENT_LOGS_DIR || DEFAULT_CLIENT_LOGS_DIR;
+
+class HttpBodyError extends Error {
+  constructor(
+    public readonly statusCode: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'HttpBodyError';
+  }
+}
 
 function sendJson(
   res: http.ServerResponse,
@@ -56,20 +76,32 @@ function isDirectLoopbackRequest(req: http.IncomingMessage): boolean {
   return true;
 }
 
-async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+async function readJsonBody(
+  req: http.IncomingMessage,
+  maxBytes = 1024 * 64,
+): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
-    if (total > 1024 * 64) {
-      throw new Error('Request body too large');
+    if (total > maxBytes) {
+      throw new HttpBodyError(413, 'Request body too large');
     }
     chunks.push(buf);
   }
   const raw = Buffer.concat(chunks).toString('utf-8').trim();
   if (!raw) return {};
-  return JSON.parse(raw) as Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new HttpBodyError(400, 'Expected JSON object body');
+    }
+    return parsed as Record<string, unknown>;
+  } catch (err) {
+    if (err instanceof HttpBodyError) throw err;
+    throw new HttpBodyError(400, 'Invalid JSON body');
+  }
 }
 
 export function createTranscoderServer(opts?: {
@@ -80,12 +112,14 @@ export function createTranscoderServer(opts?: {
   maxCacheBytes?: number;
   rclonePath?: string;
   driveRemote?: string;
+  clientLogsDir?: string;
 }) {
   const auth = new JellyfinAuthValidator(opts?.jellyfinUrl || JELLYFIN_URL);
   const cache = new TranscodeLruCache(
     opts?.cacheDir || CACHE_DIR,
     opts?.maxCacheBytes || MAX_CACHE_BYTES,
   );
+  const clientLogs = new ClientLogStore(opts?.clientLogsDir || CLIENT_LOGS_DIR);
   const transcoder = new TranscoderManager({
     ffmpegPath: opts?.ffmpegPath || FFMPEG_PATH,
     ffprobePath: opts?.ffprobePath || FFPROBE_PATH,
@@ -150,6 +184,48 @@ export function createTranscoderServer(opts?: {
       const user = await auth.validateToken(token);
       if (!user) {
         sendJson(res, 401, { error: 'Invalid Jellyfin token' });
+        return;
+      }
+
+      // POST /api/client-logs
+      if (method === 'POST' && pathname === '/api/client-logs') {
+        const body = await readJsonBody(req, MAX_TELEMETRY_PAYLOAD_BYTES);
+        if (!Array.isArray(body.events) || body.events.length === 0) {
+          sendJson(res, 400, { error: 'events must be a non-empty array' });
+          return;
+        }
+        if (body.events.length > MAX_TELEMETRY_BATCH_EVENTS) {
+          sendJson(res, 413, {
+            error: `Too many events in batch (max ${MAX_TELEMETRY_BATCH_EVENTS})`,
+          });
+          return;
+        }
+        const result = clientLogs.appendEvents(user.username, body.events);
+        sendJson(res, 200, { ok: true, ...result });
+        return;
+      }
+
+      // GET /api/client-logs?user=&cat=&since=&sessionId=&limit=
+      if (method === 'GET' && pathname === '/api/client-logs') {
+        const sinceRaw = url.searchParams.get('since') || undefined;
+        if (sinceRaw && parseSinceParam(sinceRaw) === null) {
+          sendJson(res, 400, { error: 'Invalid since parameter' });
+          return;
+        }
+        const limitRaw = url.searchParams.get('limit');
+        const limit = limitRaw ? Number(limitRaw) : undefined;
+        if (limitRaw !== null && (!Number.isFinite(limit) || (limit as number) <= 0)) {
+          sendJson(res, 400, { error: 'Invalid limit parameter' });
+          return;
+        }
+        const result = clientLogs.query({
+          user: url.searchParams.get('user') || undefined,
+          cat: url.searchParams.get('cat') || undefined,
+          since: sinceRaw,
+          sessionId: url.searchParams.get('sessionId') || undefined,
+          limit,
+        });
+        sendJson(res, 200, { ok: true, ...result });
         return;
       }
 
@@ -267,6 +343,10 @@ export function createTranscoderServer(opts?: {
 
       sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
+      if (err instanceof HttpBodyError) {
+        sendJson(res, err.statusCode, { error: err.message });
+        return;
+      }
       const message = err instanceof Error ? err.message : String(err);
       sendJson(res, 500, { error: message });
     }
@@ -277,7 +357,7 @@ export function createTranscoderServer(opts?: {
     void voice.close();
   });
 
-  return { server, transcoder, cache, auth, voice };
+  return { server, transcoder, cache, auth, voice, clientLogs };
 }
 
 if (require.main === module) {
