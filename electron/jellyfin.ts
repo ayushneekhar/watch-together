@@ -239,6 +239,8 @@ interface RawBaseItem {
 
 const APP_CLIENT_NAME = 'Watch Together';
 const APP_VERSION = '0.1.0';
+export const WS_HEARTBEAT_INTERVAL_MS = 5_000;
+export const WS_MAX_MISSED_PONGS = 2;
 
 export class JellyfinClient extends EventEmitter {
   private serverUrl = '';
@@ -257,6 +259,14 @@ export class JellyfinClient extends EventEmitter {
   public wsConnected = false;
   private cachedSpeedTest: { mbps: number; measuredAt: number } | null = null;
   private telemetry: TelemetryLogger | null = null;
+  private readonly wsHeartbeatIntervalMs: number;
+  private readonly wsMaxMissedPongs: number;
+
+  constructor(opts?: { wsHeartbeatIntervalMs?: number; wsMaxMissedPongs?: number }) {
+    super();
+    this.wsHeartbeatIntervalMs = Math.max(20, opts?.wsHeartbeatIntervalMs ?? WS_HEARTBEAT_INTERVAL_MS);
+    this.wsMaxMissedPongs = Math.max(1, opts?.wsMaxMissedPongs ?? WS_MAX_MISSED_PONGS);
+  }
 
   setTelemetry(telemetry: TelemetryLogger | null): void {
     this.telemetry = telemetry;
@@ -521,7 +531,7 @@ export class JellyfinClient extends EventEmitter {
     const list = await this.request<RawJellyfinSession[]>(
       '/Sessions',
       { method: 'GET' },
-      { timeoutMs: 5_000 },
+      { timeoutMs: 8_000 },
     );
     return Array.isArray(list) ? list : [];
   }
@@ -847,14 +857,16 @@ export class JellyfinClient extends EventEmitter {
     });
     this.ws = ws;
 
-    let awaitingPong = false;
+    let missedPongs = 0;
     let pingSentAtMs = 0;
+    let firstUnansweredPingMs = 0;
     let lastMsgAtMs = Date.now();
     let loggedFirstPong = false;
     let pongSamples: number[] = [];
 
     ws.on('pong', () => {
-      awaitingPong = false;
+      missedPongs = 0;
+      firstUnansweredPingMs = 0;
       if (pingSentAtMs > 0) {
         const rttMs = Math.max(0, Math.round(performance.now() - pingSentAtMs));
         pingSentAtMs = 0;
@@ -881,19 +893,37 @@ export class JellyfinClient extends EventEmitter {
     });
     ws.on('open', () => {
       lastMsgAtMs = Date.now();
-      // A half-open Wi-Fi connection may never produce a close frame.
+      missedPongs = 0;
+      firstUnansweredPingMs = 0;
+      // A half-open Wi-Fi connection may never produce a close frame, while brief 4-6s
+      // WAN/Wi-Fi spikes should not drop an otherwise live session. Require consecutive
+      // missed pings (default 2 x 5s = ~10s) before terminating.
       if (this.heartbeat) clearInterval(this.heartbeat);
       this.heartbeat = setInterval(() => {
-        if (awaitingPong) {
+        if (missedPongs >= this.wsMaxMissedPongs) {
+          const refMs = firstUnansweredPingMs || pingSentAtMs;
           this.telemetry?.log('ws', 'ws.pong_timeout', {
-            pingAgeMs: pingSentAtMs > 0 ? Math.round(performance.now() - pingSentAtMs) : undefined,
+            missedPongs,
+            pingAgeMs: refMs > 0 ? Math.round(performance.now() - refMs) : undefined,
             sinceLastMsgMs: Date.now() - lastMsgAtMs,
           });
           ws.terminate();
           return;
         }
-        awaitingPong = true;
-        pingSentAtMs = performance.now();
+        if (missedPongs > 0) {
+          const refMs = firstUnansweredPingMs || pingSentAtMs;
+          this.telemetry?.log('ws', 'ws.pong_slow', {
+            missedPongs,
+            pingAgeMs: refMs > 0 ? Math.round(performance.now() - refMs) : undefined,
+            sinceLastMsgMs: Date.now() - lastMsgAtMs,
+          });
+        }
+        missedPongs++;
+        const sentNow = performance.now();
+        pingSentAtMs = sentNow;
+        if (firstUnansweredPingMs === 0) {
+          firstUnansweredPingMs = sentNow;
+        }
         try {
           ws.ping();
         } catch (err) {
@@ -902,7 +932,7 @@ export class JellyfinClient extends EventEmitter {
           });
           ws.terminate();
         }
-      }, 5000);
+      }, this.wsHeartbeatIntervalMs);
       const isReconnect = this.wasConnectedOnce;
       const handshakeMs = Math.round(performance.now() - connectStartMs);
       this.wasConnectedOnce = true;
@@ -921,7 +951,8 @@ export class JellyfinClient extends EventEmitter {
 
     ws.on('message', (raw) => {
       // Any server traffic proves the socket is alive even if a proxy strips pong frames
-      awaitingPong = false;
+      missedPongs = 0;
+      firstUnansweredPingMs = 0;
       lastMsgAtMs = Date.now();
       try {
         const msg = JSON.parse(raw.toString('utf-8')) as {

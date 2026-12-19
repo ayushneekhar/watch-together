@@ -293,6 +293,7 @@ export class MpvController extends EventEmitter {
   private remoteSuppressUntilMs = 0;
   private expectedRemotePause: boolean | null = null;
   private expectedRemoteSeekSec: number | null = null;
+  private pendingLocalSeekUntilMs = 0;
   private fileLoaded = false;
   private ended = false;
   private decoding = false;
@@ -372,6 +373,10 @@ export class MpvController extends EventEmitter {
     return Boolean(this.proc && !this.proc.killed && this.state.running);
   }
 
+  hasPendingLocalSeek(): boolean {
+    return Date.now() < this.pendingLocalSeekUntilMs;
+  }
+
   async open(opts: MpvOpenOptions): Promise<void> {
     await this.stop();
 
@@ -432,6 +437,7 @@ export class MpvController extends EventEmitter {
     this.remoteSuppressUntilMs = Date.now() + 2000;
     this.expectedRemotePause = Boolean(opts.startPaused);
     this.expectedRemoteSeekSec = opts.startSec ?? 0;
+    this.pendingLocalSeekUntilMs = 0;
 
     this.state = {
       ...this.createIdleState(),
@@ -510,6 +516,7 @@ export class MpvController extends EventEmitter {
       const voDelayed = this.voDelayedFrameCount;
       this.cleanupIpc();
       this.proc = null;
+      this.pendingLocalSeekUntilMs = 0;
       this.state = this.createIdleState();
       this.emitState(true);
       this.telemetry?.log('mpv', 'mpv.exit', {
@@ -743,6 +750,7 @@ export class MpvController extends EventEmitter {
       });
     }
     this.proc = null;
+    this.pendingLocalSeekUntilMs = 0;
     this.state = this.createIdleState();
     this.emitState(true);
   }
@@ -881,6 +889,17 @@ export class MpvController extends EventEmitter {
       } else if (msg.event === 'file-loaded') {
         this.markFileLoaded();
       } else if (msg.event === 'seek') {
+        // If this seek wasn't triggered by a recent remote command, immediately guard against
+        // SyncPlay's 500ms drift check snapping the player back before our 120ms debounce emits user-seek.
+        const seekReceivedMs = Date.now();
+        const likelyRemote = seekReceivedMs < this.remoteSuppressUntilMs;
+        if (!likelyRemote) {
+          this.pendingLocalSeekUntilMs = Math.max(
+            this.pendingLocalSeekUntilMs,
+            seekReceivedMs + 500,
+          );
+          this.emit('local-seek-start');
+        }
         // Wait briefly for time-pos update then determine if user-initiated
         setTimeout(() => {
           if (!this.isRunning()) return;
@@ -890,8 +909,10 @@ export class MpvController extends EventEmitter {
             Math.abs(this.state.positionSec - this.expectedRemoteSeekSec) < 1.2;
           if (now < this.remoteSuppressUntilMs || nearExpected) {
             this.expectedRemoteSeekSec = null;
+            this.pendingLocalSeekUntilMs = 0;
             return;
           }
+          this.pendingLocalSeekUntilMs = 0;
           this.telemetry?.log('mpv', 'mpv.seek', {
             targetSec: Math.round(this.state.positionSec * 10) / 10,
             fromRemote: false,

@@ -94,6 +94,8 @@ export class SyncPlayManager extends EventEmitter {
   private telemetry: TelemetryLogger | null = null;
   private lastDriftAction: 'none' | 'speed' | 'seek' = 'none';
   private lastDriftLogMs = 0;
+  /** Holds off runDriftCheck() while a local mpv seek debounce or outgoing /SyncPlay/Seek is in flight. */
+  private localSeekGuardUntilMs = 0;
 
   constructor(
     private readonly jellyfin: JellyfinClient,
@@ -247,6 +249,12 @@ export class SyncPlayManager extends EventEmitter {
       }
     });
 
+    this.mpv.on('local-seek-start', () => {
+      if (this.state.inGroup && !this.state.reconnecting && !this.loadingQueueItem) {
+        this.localSeekGuardUntilMs = Math.max(this.localSeekGuardUntilMs, Date.now() + 600);
+      }
+    });
+
     this.mpv.on('user-seek', (positionSec: number) => {
       if (this.state.inGroup) {
         if (this.state.reconnecting || this.loadingQueueItem) {
@@ -388,9 +396,12 @@ export class SyncPlayManager extends EventEmitter {
     if (!this.jellyfin.getAccessToken()) return [];
     const version = this.roomVersion;
     try {
+      const needSessionEnrichment = !this.state.inGroup;
       const [rawGroups, sessions] = await Promise.all([
         this.jellyfin.syncPlayList(),
-        this.jellyfin.getSessions().catch(() => []),
+        needSessionEnrichment
+          ? this.jellyfin.getSessions().catch(() => [])
+          : Promise.resolve([]),
       ]);
       const selfName = this.storage.getSecrets().username;
       const groups = enrichSyncPlayGroups(rawGroups, sessions, selfName);
@@ -923,6 +934,7 @@ export class SyncPlayManager extends EventEmitter {
     this.smoothRejoinUntilMs = 0;
     this.recoveryAttempt = 0;
     this.lastDriftAction = 'none';
+    this.localSeekGuardUntilMs = 0;
     if (prevGroupId) {
       this.telemetry?.log('syncplay', 'syncplay.room_reset', {
         prevGroupId,
@@ -979,6 +991,9 @@ export class SyncPlayManager extends EventEmitter {
       prevSec: Math.round(this.mpv.getState().positionSec * 10) / 10,
     });
     if (this.state.inGroup) {
+      // Prevent runDriftCheck() from snapping mpv back to the old timeline while
+      // POST /SyncPlay/Seek is in flight across WAN before Jellyfin echoes Seek back.
+      this.localSeekGuardUntilMs = Math.max(this.localSeekGuardUntilMs, Date.now() + 2500);
       await this.jellyfin.syncPlaySeek(secondsToTicks(positionSec)).catch(() => this.retryRecovery());
     } else {
       await this.mpv.seek(positionSec, false);
@@ -1301,6 +1316,7 @@ export class SyncPlayManager extends EventEmitter {
   }
 
   private handleSyncCommand(cmd: SyncPlayServerCommand): void {
+    this.localSeekGuardUntilMs = 0;
     const plan = this.engine.applyCommand(cmd, Date.now());
     this.clearScheduledCommand();
 
@@ -1413,6 +1429,13 @@ export class SyncPlayManager extends EventEmitter {
 
   private async runDriftCheck(): Promise<void> {
     if (!this.state.inGroup || this.state.reconnecting || !this.mpv.isRunning()) return;
+    const nowMs = Date.now();
+    if (
+      nowMs < this.localSeekGuardUntilMs ||
+      (typeof this.mpv.hasPendingLocalSeek === 'function' && this.mpv.hasPendingLocalSeek())
+    ) {
+      return;
+    }
     const p = this.mpv.getState();
     if (
       p.paused ||
@@ -1429,7 +1452,6 @@ export class SyncPlayManager extends EventEmitter {
       return;
     }
 
-    const nowMs = Date.now();
     const smoothRejoin = nowMs < this.smoothRejoinUntilMs;
     const decision = this.engine.checkDrift(p.positionSec, nowMs, smoothRejoin);
     const driftMs = Math.round(decision.driftSec * 1000);
