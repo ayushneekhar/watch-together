@@ -133,6 +133,37 @@ jobs:
 
           extract_mpv "https://laboratory.stolendata.net/~djinn/mpv_osx/mpv-arm64-latest.tar.gz" "resources/mpv-arm64"
           extract_mpv "https://laboratory.stolendata.net/~djinn/mpv_osx/mpv-latest.tar.gz" "resources/mpv-x64"
+
+          # Bundle universal MoltenVK ICD so mpv uses Metal (Vulkan/macvk) instead of
+          # falling back to Apple's deprecated OpenGL emulation layer (which causes severe
+          # Cocoa main-thread / OSC / fullscreen lag on Apple Silicon & modern macOS).
+          mvk_tmp="$(mktemp -d)"
+          curl -fSL "https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-macos.tar" -o "$mvk_tmp/MoltenVK-macos.tar"
+          tar -xf "$mvk_tmp/MoltenVK-macos.tar" -C "$mvk_tmp"
+          mvk_dylib="$(find "$mvk_tmp" -path '*/macOS/libMoltenVK.dylib' -type f | head -n 1)"
+          if [[ -z "$mvk_dylib" ]]; then
+            echo "libMoltenVK.dylib not found inside MoltenVK-macos.tar" >&2
+            exit 1
+          fi
+          lipo -info "$mvk_dylib"
+          for dest in "resources/mpv-arm64" "resources/mpv-x64"; do
+            vk_dir="$dest/mpv.app/Contents/Resources/vulkan"
+            mkdir -p "$vk_dir"
+            cp "$mvk_dylib" "$vk_dir/libMoltenVK.dylib"
+            cat > "$vk_dir/MoltenVK_icd.json" <<'EOF'
+          {
+              "file_format_version": "1.0.0",
+              "ICD": {
+                  "library_path": "./libMoltenVK.dylib",
+                  "api_version": "1.4.0",
+                  "is_portability_driver": true
+              }
+          }
+          EOF
+            test -f "$vk_dir/libMoltenVK.dylib"
+            test -f "$vk_dir/MoltenVK_icd.json"
+          done
+          rm -rf "$mvk_tmp"
       - name: Build renderer and Electron main
         run: |
           npm run build:renderer

@@ -11,8 +11,8 @@ local TOAST_MSG = "wt-hud-toast"
 local REACTION_MSG = "wt-hud-reaction"
 
 local RES_Y = 720
-local RIGHT_MARGIN = 24
-local TOP_MARGIN = 22
+local RIGHT_MARGIN = 18
+local TOP_MARGIN = 16
 local MAX_REACTIONS = 4
 
 -- Colors in ASS BBGGRR format matching Watch Together's OLED + mint theme
@@ -81,7 +81,9 @@ local function ass_escape(raw)
     return s
 end
 
--- Estimate rendered width in virtual 720p pixels for a UTF-8 string (Lua 5.1 safe)
+-- Estimate rendered width in virtual 720p pixels for a UTF-8 string (Lua 5.1 safe).
+-- Tuned to proportional sans-serif glyph metrics in libass so pill boxes hug text tightly
+-- without empty dead space on the left.
 local function estimate_text_width(text, font_size)
     if type(text) ~= "string" or #text == 0 then return 0 end
     local clean = strip_variation_selectors(text)
@@ -92,28 +94,28 @@ local function estimate_text_width(text, font_size)
         local b = string.byte(clean, i)
         if b < 128 then
             local ch = string.sub(clean, i, i)
-            if ch == "i" or ch == "l" or ch == "I" or ch == "." or ch == ":" or ch == "!" or ch == "|" then
-                width = width + font_size * 0.36
+            if ch == "i" or ch == "l" or ch == "I" or ch == "." or ch == ":" or ch == "!" or ch == "|" or ch == "(" or ch == ")" then
+                width = width + font_size * 0.24
             elseif ch == " " then
-                width = width + font_size * 0.34
+                width = width + font_size * 0.25
             elseif ch == "m" or ch == "w" or ch == "M" or ch == "W" then
-                width = width + font_size * 0.80
-            elseif b >= 65 and b <= 90 then
                 width = width + font_size * 0.66
+            elseif b >= 65 and b <= 90 then
+                width = width + font_size * 0.52
             else
-                width = width + font_size * 0.56
+                width = width + font_size * 0.44
             end
             i = i + 1
         elseif b < 224 then
-            width = width + font_size * 0.65
+            width = width + font_size * 0.48
             i = i + 2
         elseif b < 240 then
-            -- Symbols (dots, hearts, arrows)
-            width = width + font_size * 0.88
+            -- Symbols (dots, middle dots, hearts)
+            width = width + font_size * 0.42
             i = i + 3
         else
             -- 4-byte SMP emoji
-            width = width + font_size * 1.15
+            width = width + font_size * 1.05
             i = i + 4
         end
     end
@@ -221,11 +223,11 @@ render_hud = function()
     local right_x = overlay.res_x - RIGHT_MARGIN
     local cursor_y = TOP_MARGIN
 
-    -- 1. Subtle Top-Right Voice Status Pill (only shown when voice chat is active)
+    -- 1. Compact Top-Right Voice Status Pill (only shown when voice chat is active)
     if voice_state.active then
-        local pill_h = 28
-        local fs = 14
-        local pad_x = 13
+        local pill_h = 22
+        local fs = 12
+        local pad_x = 10
 
         local mic_dot_col = COL_MINT
         local mic_text_col = COL_WHITE
@@ -249,12 +251,12 @@ render_hud = function()
         local partner_speaking = voice_state.partnerSpeaking and (not voice_state.partnerMuted)
 
         if voice_state.partnerCount == 0 or not voice_state.partnerName or voice_state.partnerName == "" then
-            partner_raw = "Waiting..."
-            partner_ass = string.format("{\\1c%s}Waiting...", COL_DIM)
+            partner_raw = "Waiting…"
+            partner_ass = string.format("{\\1c%s}Waiting…", COL_DIM)
         elseif partner_speaking then
-            partner_raw = "● " .. voice_state.partnerName .. " speaking"
+            partner_raw = "● " .. voice_state.partnerName
             partner_ass = string.format(
-                "{\\fs11\\1c%s}●{\\fs%d\\1c%s} %s speaking",
+                "{\\fs9\\1c%s}●{\\fs%d\\1c%s} %s",
                 COL_MINT,
                 fs,
                 COL_MINT,
@@ -264,15 +266,15 @@ render_hud = function()
             partner_raw = voice_state.partnerName .. " (muted)"
             partner_ass = string.format("{\\1c%s}%s (muted)", COL_GRAY, ass_escape(voice_state.partnerName))
         elseif not voice_state.partnerConnected then
-            partner_raw = voice_state.partnerName .. " ..."
-            partner_ass = string.format("{\\1c%s}%s ...", COL_DIM, ass_escape(voice_state.partnerName))
+            partner_raw = voice_state.partnerName .. "…"
+            partner_ass = string.format("{\\1c%s}%s…", COL_DIM, ass_escape(voice_state.partnerName))
         else
             partner_raw = voice_state.partnerName
             partner_ass = string.format("{\\1c%s}%s", COL_GRAY, ass_escape(voice_state.partnerName))
         end
 
-        local full_plain = "● " .. mic_label .. "  ·  " .. partner_raw
-        local pill_w = math.max(120, round_int(estimate_text_width(full_plain, fs) + pad_x * 2 + 8))
+        local full_plain = "● " .. mic_label .. " · " .. partner_raw
+        local pill_w = math.max(72, round_int(estimate_text_width(full_plain, fs) + pad_x * 2 + 4))
         local pill_x = right_x - pill_w
 
         local highlighted = voice_state.pttActive or partner_speaking or (voice_state.selfSpeaking and not voice_state.muted)
@@ -285,20 +287,21 @@ render_hud = function()
             border_col = COL_BORDER_MUTED
         end
 
-        local bg_opacity = highlighted and 0.84 or 0.72
-        local border_opacity = highlighted and 0.90 or 0.70
-        local text_opacity = highlighted and 0.98 or 0.88
+        -- Stay subtle and unobtrusive when nobody is talking; brighten cleanly when active.
+        local bg_opacity = highlighted and 0.84 or 0.48
+        local border_opacity = highlighted and 0.88 or 0.40
+        local text_opacity = highlighted and 0.98 or 0.68
 
         lines[#lines + 1] = build_rounded_rect_line(
-            pill_x, cursor_y, pill_w, pill_h, 14,
+            pill_x, cursor_y, pill_w, pill_h, 11,
             COL_BG, bg_opacity, border_col, border_opacity
         )
 
         local text_y = round_int(cursor_y + pill_h / 2)
         local text_alpha = alpha_hex(text_opacity)
         lines[#lines + 1] = string.format(
-            "{\\an6\\pos(%d,%d)\\fs%d\\bord0\\shad0\\1a%s}{\\fs11\\1c%s}●{\\fs%d\\1c%s} %s{\\1c%s}  ·  %s",
-            right_x - pad_x,
+            "{\\an5\\pos(%d,%d)\\fs%d\\bord0\\shad0\\1a%s}{\\fs9\\1c%s}●{\\fs%d\\1c%s} %s{\\1c%s} · %s",
+            round_int(pill_x + pill_w / 2),
             text_y,
             fs,
             text_alpha,
@@ -310,7 +313,7 @@ render_hud = function()
             partner_ass
         )
 
-        cursor_y = cursor_y + pill_h + 8
+        cursor_y = cursor_y + pill_h + 6
     end
 
     -- 2. Short Toast Alert (beneath pill or top-right)

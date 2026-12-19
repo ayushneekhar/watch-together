@@ -79,8 +79,39 @@ export interface MpvOpenOptions {
 }
 
 /**
+ * Locate a MoltenVK Vulkan ICD JSON on macOS (preferring the one bundled inside
+ * `mpv.app/Contents/Resources/vulkan/`, then Homebrew / local installs).
+ * Without a Vulkan ICD, stolendata's macOS mpv falls back to Apple's deprecated
+ * OpenGL emulation layer (`AppleMetalOpenGLRenderer`), causing severe UI/OSC lag.
+ */
+export function locateMacVulkanIcd(
+  resourcesPath?: string,
+  mpvBin?: string | null,
+  exists: (p: string) => boolean = fs.existsSync,
+): string | null {
+  const candidates: string[] = [];
+  if (mpvBin) {
+    // <...>/mpv.app/Contents/MacOS/mpv -> <...>/mpv.app/Contents/Resources/vulkan/MoltenVK_icd.json
+    candidates.push(path.resolve(path.dirname(mpvBin), '..', 'Resources', 'vulkan', 'MoltenVK_icd.json'));
+  }
+  if (resourcesPath) {
+    candidates.push(
+      path.join(resourcesPath, 'mpv', 'mpv.app', 'Contents', 'Resources', 'vulkan', 'MoltenVK_icd.json'),
+    );
+  }
+  candidates.push(
+    '/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json',
+    '/usr/local/etc/vulkan/icd.d/MoltenVK_icd.json',
+  );
+  for (const c of candidates) {
+    if (c && exists(c)) return path.resolve(c);
+  }
+  return null;
+}
+
+/**
  * Build mpv CLI arguments for `MpvController.open()`.
- * Exported for unit tests so stream cache tuning and HUD script options stay verified.
+ * Exported for unit tests so stream cache tuning, macOS GPU backend, and HUD options stay verified.
  */
 export function buildMpvOpenArgs(
   opts: MpvOpenOptions,
@@ -88,9 +119,12 @@ export function buildMpvOpenArgs(
     ipcPath: string;
     headless?: boolean;
     hudScript?: string | null;
+    platform?: NodeJS.Platform;
+    macVulkanIcd?: string | null;
     exists?: (p: string) => boolean;
   },
 ): { args: string[]; externalSubs: string[] } {
+  const platform = extra.platform ?? process.platform;
   const args: string[] = [
     `--input-ipc-server=${extra.ipcPath}`,
     '--idle=no',
@@ -107,6 +141,17 @@ export function buildMpvOpenArgs(
     args.push('--vo=null', '--ao=null', '--force-window=no', '--no-terminal');
   } else {
     args.push('--force-window=yes', '--hwdec=auto-safe');
+    if (platform === 'darwin') {
+      args.push('--macos-title-bar-appearance=darkAqua');
+      if (extra.macVulkanIcd) {
+        // Use Metal via Vulkan/MoltenVK + libplacebo instead of deprecated OpenGL emulation.
+        args.push('--vo=gpu-next,gpu', '--gpu-api=vulkan');
+      }
+    }
+    // Sleek, unobtrusive OSC matching Watch Together's OLED + mint theme
+    args.push(
+      '--script-opts-append=osc-layout=bottombar,osc-seekbarstyle=bar,osc-seekbarhandlesize=0.55,osc-deadzonesize=0.8,osc-hidetimeout=1500,osc-vidscale=no,osc-boxalpha=110,osc-background_color=#0E0E0E,osc-timecode_color=#3DDC97,osc-timetotal=yes',
+    );
   }
 
   if (opts.sourceMode === 'stream') {
@@ -139,9 +184,15 @@ export function buildMpvOpenArgs(
   if (extra.hudScript) {
     args.push(`--script=${extra.hudScript}`);
     if (opts.sourceMode === 'stream') {
-      // Tell watch-together-hud.lua to route j/J subtitle cycling through Watch Together
-      // so embedded text tracks are loaded externally instead of flushing the video cache.
-      args.push('--script-opts=wt-stream=1');
+      // Tell watch-together-hud.lua AND mpv's OSC subtitle button to route subtitle cycling
+      // through Watch Together so embedded text tracks load externally without flushing cache.
+      args.push('--script-opts-append=wt-stream=1');
+      if (!extra.headless) {
+        args.push(
+          '--script-opts-append=osc-sub_track_mbtn_left_command=script-message wt-hud-action sub-cycle next',
+          '--script-opts-append=osc-sub_track_mbtn_mid_command=script-message wt-hud-action sub-cycle prev',
+        );
+      }
     }
   }
   args.push(opts.source);
@@ -349,10 +400,16 @@ export class MpvController extends EventEmitter {
 
     const headless = process.env.WT_MPV_HEADLESS === '1';
     const hudScript = locateHudScript(this.resourcesPath);
+    const macVulkanIcd =
+      process.platform === 'darwin' && !headless
+        ? locateMacVulkanIcd(this.resourcesPath, bin)
+        : null;
     const { args, externalSubs } = buildMpvOpenArgs(opts, {
       ipcPath: this.ipcPath,
       headless,
       hudScript,
+      platform: process.platform,
+      macVulkanIcd,
     });
 
     this.fileLoaded = false;
@@ -399,9 +456,18 @@ export class MpvController extends EventEmitter {
       hasHud: Boolean(hudScript),
     });
 
+    const spawnEnv = macVulkanIcd
+      ? {
+          ...process.env,
+          VK_DRIVER_FILES: macVulkanIcd,
+          VK_ICD_FILENAMES: macVulkanIcd,
+        }
+      : process.env;
+
     const proc = spawn(bin, args, {
       stdio: ['ignore', 'ignore', 'pipe'],
       windowsHide: headless,
+      env: spawnEnv,
     });
     this.proc = proc;
 

@@ -527,7 +527,10 @@ describe('Stream subtitle cache-flush prevention & mpv stream launch flags', () 
     expect(streamArgs).toContain('--cache-secs=120');
     expect(streamArgs).toContain('--demuxer-max-bytes=64MiB');
     expect(streamArgs).toContain('--demuxer-max-back-bytes=32MiB');
-    expect(streamArgs).toContain('--script-opts=wt-stream=1');
+    expect(streamArgs).toContain('--script-opts-append=wt-stream=1');
+    expect(streamArgs).toContain(
+      '--script-opts-append=osc-sub_track_mbtn_left_command=script-message wt-hud-action sub-cycle next',
+    );
 
     const localArgs = buildMpvOpenArgs(
       {
@@ -541,7 +544,7 @@ describe('Stream subtitle cache-flush prevention & mpv stream launch flags', () 
 
     expect(localArgs).not.toContain('--cache-pause-wait=3');
     expect(localArgs).not.toContain('--cache-secs=120');
-    expect(localArgs).not.toContain('--script-opts=wt-stream=1');
+    expect(localArgs).not.toContain('--script-opts-append=wt-stream=1');
   });
 
   it('parses sub-cycle HUD actions and does not forward them as voice hotkeys', () => {

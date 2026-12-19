@@ -76,7 +76,7 @@ interface SavedVoicePrefs {
 const VOICE_PREFS_STORAGE_KEY = 'wt_voice_prefs_v1';
 const SPEAKING_RMS_THRESHOLD = 0.02;
 const SPEAKING_HANGOVER_MS = 350;
-const SPEAKING_POLL_MS = 40;
+const SPEAKING_POLL_MS = 80;
 const PARTNER_AUDIO_SILENCE_FLOOR = 0.005;
 const STATE_SEND_MIN_INTERVAL_MS = 220;
 const WS_PING_INTERVAL_MS = 25_000;
@@ -600,22 +600,27 @@ export class VoiceChatClient {
       let anyServerFallbackSpeaking = false;
 
       for (const peer of this.peers.values()) {
+        if (peer.info.muted) {
+          if (peer.localAudioSpeaking) {
+            peer.localAudioSpeaking = false;
+            peer.lastSpeechAt = 0;
+            changed = true;
+          }
+          continue;
+        }
         if (peer.audioAnalyser) {
           hasRemoteAnalyser = true;
           const rms = computeAnalyserRms(peer.audioAnalyser, this.sampleBuffer);
-          if (!peer.info.muted) {
-            if (rms > maxRemoteRms) maxRemoteRms = rms;
-          }
+          if (rms > maxRemoteRms) maxRemoteRms = rms;
           if (rms >= SPEAKING_RMS_THRESHOLD) {
             peer.lastSpeechAt = now;
           }
-          const nextRemoteSpeaking =
-            !peer.info.muted && now - peer.lastSpeechAt < SPEAKING_HANGOVER_MS;
+          const nextRemoteSpeaking = now - peer.lastSpeechAt < SPEAKING_HANGOVER_MS;
           if (nextRemoteSpeaking !== peer.localAudioSpeaking) {
             peer.localAudioSpeaking = nextRemoteSpeaking;
             changed = true;
           }
-        } else if (!peer.info.muted && peer.serverSpeaking) {
+        } else if (peer.serverSpeaking) {
           anyServerFallbackSpeaking = true;
         }
       }

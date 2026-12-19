@@ -248,6 +248,27 @@ export function parseTailscaleStatusJson(rawStdout: string): TailscaleStatus | n
   };
 }
 
+/**
+ * Build the child-process environment for invoking the Tailscale CLI.
+ * On macOS, `/Applications/Tailscale.app/Contents/MacOS/Tailscale` is a dual-mode
+ * GUI + CLI binary that inspects `TERM` / `SHLVL` to decide whether it was invoked
+ * from a CLI. Packaged macOS `.app` bundles launch with neither set, causing the
+ * binary to fail with `Tailscale.CLIError error 3`.
+ */
+export function buildTailscaleExecEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  if (platform !== 'darwin') {
+    return baseEnv;
+  }
+  return {
+    ...baseEnv,
+    TERM: baseEnv.TERM || 'dumb',
+    SHLVL: baseEnv.SHLVL || '1',
+  };
+}
+
 function defaultExecFile(file: string, args: string[], timeoutMs: number): Promise<ExecResult> {
   return new Promise((resolve) => {
     execFile(
@@ -257,6 +278,7 @@ function defaultExecFile(file: string, args: string[], timeoutMs: number): Promi
         timeout: timeoutMs,
         windowsHide: true,
         maxBuffer: 2 * 1024 * 1024,
+        env: buildTailscaleExecEnv(process.env, process.platform),
       },
       (error, stdout, stderr) => {
         resolve({

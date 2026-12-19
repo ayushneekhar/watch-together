@@ -24,6 +24,7 @@ import type {
 } from '../shared/types';
 import { DownloadManager } from './downloader';
 import { JellyfinClient } from './jellyfin';
+import { MacAutoUpdater } from './mac-updater';
 import { MpvController } from './mpv';
 import { SeerrClient } from './seerr';
 import { AppStorage } from './storage';
@@ -46,6 +47,7 @@ let pcHealth: PcHealthMonitor;
 
 let currentSession: AuthSession | null = null;
 let updateState: UpdateState = { status: 'idle' };
+const macUpdater = new MacAutoUpdater();
 let offlineReconnectTimer: NodeJS.Timeout | null = null;
 let smartDownloadsTimer: NodeJS.Timeout | null = null;
 let reconnectingSession = false;
@@ -118,66 +120,20 @@ function setUpdateState(next: UpdateState): void {
   sendToRenderer('updates:state', updateState);
 }
 
-function isNewerVersion(latest: string, current: string): boolean {
-  const a = latest.replace(/^v/i, '').split('.').map((n) => Number(n) || 0);
-  const b = current.replace(/^v/i, '').split('.').map((n) => Number(n) || 0);
-  for (let i = 0; i < Math.max(a.length, b.length); i++) {
-    const diff = (a[i] || 0) - (b[i] || 0);
-    if (diff !== 0) return diff > 0;
-  }
-  return false;
-}
-
 async function checkMacGitHubUpdate(): Promise<UpdateState> {
-  setUpdateState({ status: 'checking' });
-  try {
-    const res = await fetch(
-      'https://api.github.com/repos/ayushneekhar/watch-together/releases/latest',
-      {
-        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'Watch-Together' },
-        signal: AbortSignal.timeout(10_000),
-      },
-    );
-    if (!res.ok) {
-      throw new Error(`GitHub API HTTP ${res.status}`);
-    }
-    const rel = (await res.json()) as {
-      tag_name?: string;
-      html_url?: string;
-      assets?: Array<{ name: string; browser_download_url: string }>;
-    };
-    const latestVer = (rel.tag_name || '').replace(/^v/i, '');
-    const currentVer = app.getVersion();
-    if (!latestVer || !isNewerVersion(latestVer, currentVer)) {
-      setUpdateState({
-        status: 'not-available',
-        version: currentVer,
-        message: `Up to date (v${currentVer})`,
-      });
-      return updateState;
-    }
-
-    const archSuffix = process.arch === 'arm64' ? 'arm64.dmg' : 'x64.dmg';
-    const dmgAsset = (rel.assets || []).find((a) => a.name.endsWith(archSuffix));
-    setUpdateState({
-      status: 'available',
-      version: latestVer,
-      downloadUrl: dmgAsset?.browser_download_url || rel.html_url,
-      message: `Update v${latestVer} is available — download the new .dmg to update.`,
-    });
-    return updateState;
-  } catch (err) {
-    setUpdateState({
-      status: 'error',
-      message: err instanceof Error ? err.message : 'Update check failed',
-    });
-    return updateState;
-  }
+  return macUpdater.checkAndDownload({
+    currentVersion: app.getVersion(),
+    arch: process.arch,
+    execPath: process.execPath,
+    userDataDir: app.getPath('userData'),
+    onStateChange: setUpdateState,
+  });
 }
 
 function setupAutoUpdater(): void {
   if (process.platform === 'darwin') {
-    // Unsigned macOS builds cannot use Squirrel in-place replacement; check GitHub Releases cleanly
+    // Built-in macOS self-updater downloads the release .zip and atomically swaps the
+    // .app bundle on "Restart & Update" (no Developer ID certificate required).
     if (app.isPackaged) {
       setTimeout(() => {
         void checkMacGitHubUpdate().catch(() => {});
@@ -679,6 +635,20 @@ function registerIpcHandlers(): void {
     return updateState;
   });
   ipcMain.handle('updates:installNow', () => {
+    if (process.platform === 'darwin') {
+      const ok = macUpdater.installAndRestart({
+        pid: process.pid,
+        execPath: process.execPath,
+        quit: () => app.quit(),
+      });
+      if (!ok) {
+        setUpdateState({
+          status: 'error',
+          message: 'Could not install update automatically. Please download the latest .dmg.',
+        });
+      }
+      return;
+    }
     autoUpdater.quitAndInstall();
   });
   ipcMain.handle('updates:openDownload', async (_evt, url?: string) => {
