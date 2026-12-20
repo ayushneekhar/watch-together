@@ -119,6 +119,7 @@ describe('mpv HUD IPC protocol & client-message parsing', () => {
     expect(reactionCmd[0]).toBe('script-message');
     expect(reactionCmd[1]).toBe(MPV_HUD_REACTION_MESSAGE);
     expect(JSON.parse(reactionCmd[2])).toEqual({
+      icon: 'laugh',
       emoji: '😂',
       label: 'Haha',
       senderName: 'Amrita',

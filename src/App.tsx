@@ -36,6 +36,7 @@ import { OfflineLibraryView } from './components/OfflineLibraryView';
 import { SettingsView } from './components/SettingsView';
 import { SyncPlayBar } from './components/SyncPlayBar';
 import type { TailscaleBusyState, TailscaleControlProps } from './components/TailscaleRecoveryButton';
+import { useRoomChat } from './voice/useRoomChat';
 import { useVoiceChat } from './voice/useVoiceChat';
 
 type NavTab = 'home' | 'discover' | 'downloads' | 'settings';
@@ -144,6 +145,14 @@ export const App: React.FC = () => {
     setSettings(next);
   }, []);
 
+  const roomChat = useRoomChat({
+    syncPlay,
+    offline: Boolean(session?.offline),
+    authenticated: Boolean(session),
+    currentUsername: session?.username,
+    onToast: showToast,
+  });
+
   const voice = useVoiceChat({
     syncPlay,
     offline: Boolean(session?.offline),
@@ -152,6 +161,7 @@ export const App: React.FC = () => {
     autoDuckEnabled: settings?.voiceAutoDuck ?? true,
     onSetAutoDuckEnabled: handleSetVoiceAutoDuck,
     onToast: showToast,
+    sendRoomReaction: roomChat.sendReaction,
   });
 
   useEffect(() => {
@@ -960,6 +970,7 @@ export const App: React.FC = () => {
         currentUsername={session.username}
         offline={isOffline}
         voice={voice}
+        chat={roomChat}
       />
 
       {/* Item Detail Modal */}

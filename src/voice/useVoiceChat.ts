@@ -13,6 +13,8 @@ import {
   type VoicePeerInfo,
   type VoiceReactionId,
 } from '../../shared/voice';
+import { getAppClientId } from './client-id';
+import { presentIncomingReaction } from './reaction-presenter';
 import {
   fetchVoiceRoomPeers,
   VoiceChatClient,
@@ -80,6 +82,8 @@ export function useVoiceChat(opts: {
   autoDuckEnabled: boolean;
   onSetAutoDuckEnabled: (enabled: boolean) => Promise<void> | void;
   onToast?: (message: string) => void;
+  /** Sends a reaction over the always-on room channel; returns false when it is down. */
+  sendRoomReaction?: (id: VoiceReactionId) => boolean;
 }): VoiceController {
   const {
     syncPlay,
@@ -89,6 +93,7 @@ export function useVoiceChat(opts: {
     autoDuckEnabled,
     onSetAutoDuckEnabled,
     onToast,
+    sendRoomReaction,
   } = opts;
   const clientRef = useRef<VoiceChatClient | null>(null);
   if (!clientRef.current) {
@@ -101,6 +106,8 @@ export function useVoiceChat(opts: {
 
   const onToastRef = useRef(onToast);
   onToastRef.current = onToast;
+  const sendRoomReactionRef = useRef(sendRoomReaction);
+  sendRoomReactionRef.current = sendRoomReaction;
 
   const currentUsernameRef = useRef(currentUsername);
   currentUsernameRef.current = currentUsername;
@@ -112,17 +119,10 @@ export function useVoiceChat(opts: {
     const client = clientRef.current!;
     const unsubscribe = client.subscribe(setState);
 
+    // Only fires for reactions relayed over the voice socket (older companion servers, or while
+    // the room channel is down); the server otherwise delivers them on the room channel.
     const unsubscribeReactions = client.subscribeReactions((evt) => {
-      const senderName = formatDisplayName(evt.userName) || evt.userName;
-      void window.watchTogether.voice.pushHudReaction({
-        emoji: evt.emoji,
-        label: evt.label,
-        senderName,
-        fromSelf: false,
-      });
-      onToastRef.current?.(
-        evt.label ? `${evt.emoji} ${senderName} · ${evt.label}` : `${evt.emoji} ${senderName}`,
-      );
+      presentIncomingReaction(evt, onToastRef.current);
     });
 
     const unsubscribePartnerAudio = client.subscribePartnerAudio((sample) => {
@@ -279,17 +279,20 @@ export function useVoiceChat(opts: {
         : getVoiceReactionById(slotOrId);
     if (!preset) return;
 
-    if (current.status !== 'connected') {
-      void window.watchTogether.voice.pushHudToast({
-        text: 'Join voice to send reactions',
-        tone: 'warn',
-      });
-      return;
+    // Prefer the room channel (works without the mic); fall back to the voice socket.
+    const sentViaRoom = sendRoomReactionRef.current?.(preset.id) ?? false;
+    if (!sentViaRoom) {
+      if (current.status !== 'connected') {
+        const text = 'Room chat is reconnecting — try again';
+        void window.watchTogether.voice.pushHudToast({ text, tone: 'warn' });
+        onToastRef.current?.(text);
+        return;
+      }
+      client.sendReaction(preset.id);
     }
-
-    client.sendReaction(preset.id);
     const selfLabel = formatDisplayName(currentUsernameRef.current) || 'You';
     void window.watchTogether.voice.pushHudReaction({
+      reactionId: preset.id,
       emoji: preset.emoji,
       label: preset.label,
       senderName: selfLabel,
@@ -452,6 +455,7 @@ export function useVoiceChat(opts: {
         token: cfg.jellyfinToken,
         roomId: syncPlay.groupId,
         deviceName: cfg.deviceName,
+        clientId: getAppClientId(),
       });
       setRoomPeers([]);
       void refreshDevices();

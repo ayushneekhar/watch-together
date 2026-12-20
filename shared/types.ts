@@ -1,5 +1,6 @@
 import type {
   MpvHudAction,
+  MpvHudChat,
   MpvHudReaction,
   MpvHudToast,
   MpvHudVoiceState,
@@ -515,6 +516,7 @@ export interface WatchTogetherApi {
     syncHudState: (state: MpvHudVoiceState) => Promise<void>;
     pushHudToast: (toast: MpvHudToast) => Promise<void>;
     pushHudReaction: (reaction: MpvHudReaction) => Promise<void>;
+    pushHudChat: (chat: MpvHudChat) => Promise<void>;
     reportPartnerAudio: (sample: { rms: number; speaking: boolean }) => Promise<void>;
     onHudAction: (cb: (action: MpvHudAction) => void) => () => void;
   };

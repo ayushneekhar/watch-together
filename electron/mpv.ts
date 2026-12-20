@@ -5,10 +5,12 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  buildMpvHudChatCommand,
   buildMpvHudReactionCommand,
   buildMpvHudStateCommand,
   buildMpvHudToastCommand,
   parseMpvHudClientMessage,
+  type MpvHudChat,
   type MpvHudReaction,
   type MpvHudToast,
   type MpvHudVoiceState,
@@ -66,6 +68,40 @@ export function dedupeExternalSubtitlePaths(
     out.push(resolved);
   }
   return out;
+}
+
+/**
+ * Why an mpv process exited:
+ * - `internal`: Watch Together asked mpv to stop (item switch, source switch, Stop command, app quit).
+ * - `eof`: playback reached the end of the file (`--keep-open=no` auto-close).
+ * - `user-quit`: the user closed mpv directly (`q` / `Q` / window close button) — clean exit code 0.
+ * - `error`: mpv failed to load/play media, crashed, or was killed by a signal.
+ */
+export type MpvExitReason = 'internal' | 'eof' | 'user-quit' | 'error';
+
+export interface MpvExitInfo {
+  itemId: string | null;
+  positionSec: number;
+  durationSec: number;
+  ended: boolean;
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  stderr: string;
+  reason: MpvExitReason;
+}
+
+export function classifyMpvExit(input: {
+  intentional: boolean;
+  ended: boolean;
+  code: number | null;
+  signal: NodeJS.Signals | string | null;
+}): MpvExitReason {
+  if (input.intentional) return 'internal';
+  if (input.ended) return 'eof';
+  // mpv exits with 0 for `quit` (q), `quit-watch-later` (Q) and closing the window.
+  // Codes 1–3 mean init/playback failures and 4 means it was interrupted by a signal.
+  if (input.code === 0 && !input.signal) return 'user-quit';
+  return 'error';
 }
 
 export interface MpvOpenOptions {
@@ -312,6 +348,8 @@ export class MpvController extends EventEmitter {
   private lastCacheLowLogMs = 0;
   private lastStderrLogMs = 0;
   private eofLogged = false;
+  /** mpv processes Watch Together itself asked to quit (restart, item/source switch, Stop). */
+  private readonly intentionalStopProcs = new WeakSet<ChildProcess>();
 
   constructor(private readonly resourcesPath?: string) {
     super();
@@ -514,12 +552,19 @@ export class MpvController extends EventEmitter {
       const lastPos = this.state.positionSec;
       const frameDrops = this.frameDropCount;
       const voDelayed = this.voDelayedFrameCount;
+      const reason = classifyMpvExit({
+        intentional: this.intentionalStopProcs.has(proc),
+        ended,
+        code,
+        signal,
+      });
       this.cleanupIpc();
       this.proc = null;
       this.pendingLocalSeekUntilMs = 0;
       this.state = this.createIdleState();
       this.emitState(true);
       this.telemetry?.log('mpv', 'mpv.exit', {
+        reason,
         itemId: wasItemId,
         posSec: Math.round(lastPos * 10) / 10,
         durationSec: Math.round(durationSec * 10) / 10,
@@ -530,7 +575,17 @@ export class MpvController extends EventEmitter {
         voDelayed,
         stderr: code && code !== 0 && stderrTail.trim() ? stderrTail.trim().slice(-240) : undefined,
       });
-      this.emit('exit', { itemId: wasItemId, positionSec: lastPos, durationSec, ended, code, signal, stderr: stderrTail });
+      const info: MpvExitInfo = {
+        itemId: wasItemId,
+        positionSec: lastPos,
+        durationSec,
+        ended,
+        code,
+        signal,
+        stderr: stderrTail,
+        reason,
+      };
+      this.emit('exit', info);
     });
 
     try {
@@ -709,7 +764,22 @@ export class MpvController extends EventEmitter {
     }
   }
 
+  async sendHudChat(chat: MpvHudChat): Promise<void> {
+    if (!this.socket || this.socket.destroyed) return;
+    const cmd = buildMpvHudChatCommand(chat);
+    if (!cmd) return;
+    try {
+      await this.sendCommand(cmd);
+    } catch {
+      // ignore transient HUD errors
+    }
+  }
+
   async stop(): Promise<void> {
+    if (this.proc) {
+      // Mark before sending `quit` so the exit handler never mistakes this for the user closing mpv.
+      this.intentionalStopProcs.add(this.proc);
+    }
     if (this.socket) {
       try {
         const pos = await this.sendCommand(['get_property', 'time-pos']).catch(() => null);

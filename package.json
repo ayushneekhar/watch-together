@@ -40,6 +40,7 @@
     "electron": "^36.3.1",
     "electron-builder": "^26.0.12",
     "eslint": "^9.27.0",
+    "fengari": "^0.1.5",
     "globals": "^16.1.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",

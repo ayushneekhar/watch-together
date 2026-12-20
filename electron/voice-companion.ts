@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import {
   createInactiveMpvHudVoiceState,
   type MpvHudAction,
+  type MpvHudChat,
   type MpvHudReaction,
   type MpvHudToast,
   type MpvHudVoiceState,
@@ -19,6 +20,7 @@ export interface MpvCompanionTarget extends EventEmitter {
   sendHudVoiceState(state: MpvHudVoiceState): Promise<void>;
   sendHudToast(toast: MpvHudToast): Promise<void>;
   sendHudReaction(reaction: MpvHudReaction): Promise<void>;
+  sendHudChat(chat: MpvHudChat): Promise<void>;
 }
 
 export interface VoiceCompanionControllerOptions {
@@ -135,6 +137,11 @@ export class VoiceCompanionController extends EventEmitter {
   pushHudReaction(reaction: MpvHudReaction): void {
     if (!this.mpv.isRunning()) return;
     void this.mpv.sendHudReaction(reaction);
+  }
+
+  pushHudChat(chat: MpvHudChat): void {
+    if (!this.mpv.isRunning()) return;
+    void this.mpv.sendHudChat(chat);
   }
 
   reportPartnerAudio(sample: VoiceDuckingInput): void {

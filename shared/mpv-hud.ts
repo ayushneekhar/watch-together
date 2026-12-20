@@ -1,9 +1,20 @@
-import { VOICE_REACTIONS, type VoiceReactionPreset } from './voice';
+import {
+  resolveHudReactionIcon,
+  segmentHudText,
+  stripHudEmoji,
+  type HudIconId,
+  type HudTextSegment,
+} from './hud-text';
+import { VOICE_REACTIONS, type VoiceReactionId, type VoiceReactionPreset } from './voice';
 
 export const MPV_HUD_ACTION_MESSAGE = 'wt-hud-action';
 export const MPV_HUD_STATE_MESSAGE = 'wt-hud-state';
 export const MPV_HUD_TOAST_MESSAGE = 'wt-hud-toast';
 export const MPV_HUD_REACTION_MESSAGE = 'wt-hud-reaction';
+export const MPV_HUD_CHAT_MESSAGE = 'wt-hud-chat';
+
+export const MPV_HUD_CHAT_MAX_CHARS = 140;
+export const MPV_HUD_CHAT_DEFAULT_DURATION_MS = 4500;
 
 export const MPV_HUD_VOLUME_STEP_PCT = 10;
 export const MPV_HUD_MIN_VOLUME_DELTA = -50;
@@ -32,11 +43,36 @@ export interface MpvHudToast {
 }
 
 export interface MpvHudReaction {
+  /** Preset id; lets the HUD draw the matching vector icon instead of a color emoji glyph. */
+  reactionId?: VoiceReactionId;
   emoji: string;
   label: string;
   senderName: string;
   fromSelf: boolean;
   durationMs?: number;
+}
+
+export interface MpvHudChat {
+  senderName: string;
+  text: string;
+  fromSelf: boolean;
+  durationMs?: number;
+}
+
+export interface MpvHudReactionPayload {
+  icon: HudIconId;
+  emoji: string;
+  label: string;
+  senderName: string;
+  fromSelf: boolean;
+  durationMs: number;
+}
+
+export interface MpvHudChatPayload {
+  senderName: string;
+  segments: HudTextSegment[];
+  fromSelf: boolean;
+  durationMs: number;
 }
 
 export type MpvHudAction =
@@ -172,7 +208,7 @@ export function buildMpvHudStateCommand(state: MpvHudVoiceState): [string, strin
 
 export function buildMpvHudToastCommand(toast: MpvHudToast): [string, string, string] {
   const payload: Required<MpvHudToast> = {
-    text: toast.text.trim().slice(0, 120),
+    text: stripHudEmoji(toast.text).slice(0, 120),
     tone: toast.tone ?? 'info',
     durationMs: Math.max(500, Math.min(8000, Math.round(toast.durationMs ?? 2000))),
   };
@@ -180,12 +216,28 @@ export function buildMpvHudToastCommand(toast: MpvHudToast): [string, string, st
 }
 
 export function buildMpvHudReactionCommand(reaction: MpvHudReaction): [string, string, string] {
-  const payload: Required<MpvHudReaction> = {
+  const payload: MpvHudReactionPayload = {
+    icon: resolveHudReactionIcon({ reactionId: reaction.reactionId, emoji: reaction.emoji }),
     emoji: reaction.emoji.slice(0, 16),
-    label: reaction.label.trim().slice(0, 24),
-    senderName: reaction.senderName.trim().slice(0, 32),
+    label: stripHudEmoji(reaction.label).slice(0, 24),
+    senderName: stripHudEmoji(reaction.senderName).slice(0, 32),
     fromSelf: Boolean(reaction.fromSelf),
     durationMs: Math.max(800, Math.min(6000, Math.round(reaction.durationMs ?? 2400))),
   };
   return ['script-message', MPV_HUD_REACTION_MESSAGE, JSON.stringify(payload)];
+}
+
+export function buildMpvHudChatCommand(chat: MpvHudChat): [string, string, string] | null {
+  const segments = segmentHudText(chat.text, MPV_HUD_CHAT_MAX_CHARS);
+  if (segments.length === 0) return null;
+  const payload: MpvHudChatPayload = {
+    senderName: stripHudEmoji(chat.senderName).slice(0, 32) || 'Partner',
+    segments,
+    fromSelf: Boolean(chat.fromSelf),
+    durationMs: Math.max(
+      1500,
+      Math.min(8000, Math.round(chat.durationMs ?? MPV_HUD_CHAT_DEFAULT_DURATION_MS)),
+    ),
+  };
+  return ['script-message', MPV_HUD_CHAT_MESSAGE, JSON.stringify(payload)];
 }

@@ -277,6 +277,7 @@ describe('VoiceCompanionController', () => {
       sendHudVoiceState: ReturnType<typeof vi.fn>;
       sendHudToast: ReturnType<typeof vi.fn>;
       sendHudReaction: ReturnType<typeof vi.fn>;
+      sendHudChat: ReturnType<typeof vi.fn>;
     };
     emitter.running = true;
     emitter.volume = initialVolume;
@@ -288,6 +289,7 @@ describe('VoiceCompanionController', () => {
     emitter.sendHudVoiceState = vi.fn(async () => {});
     emitter.sendHudToast = vi.fn(async () => {});
     emitter.sendHudReaction = vi.fn(async () => {});
+    emitter.sendHudChat = vi.fn(async () => {});
     return emitter;
   }
 

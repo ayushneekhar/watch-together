@@ -47,6 +47,8 @@ export interface VoiceJoinOptions {
   token: string;
   roomId: string;
   deviceName: string;
+  /** Per-app id shared with the room channel so reactions are delivered once per app. */
+  clientId?: string;
 }
 
 export interface AudioDeviceList {
@@ -277,7 +279,13 @@ export class VoiceChatClient {
       this.localStream = stream;
       this.setupAudioGraph(stream);
 
-      const wsUrl = buildVoiceWsUrl(opts.transcoderUrl, opts.roomId, opts.token, opts.deviceName);
+      const wsUrl = buildVoiceWsUrl(
+        opts.transcoderUrl,
+        opts.roomId,
+        opts.token,
+        opts.deviceName,
+        opts.clientId,
+      );
       await this.connectWebSocket(wsUrl, gen);
     } catch (err) {
       if (gen !== this.generation) return;
