@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Check,
   Compass,
@@ -96,12 +96,25 @@ export const App: React.FC = () => {
   const [tailscalePermissionDenied, setTailscalePermissionDenied] = useState(false);
   const [libraryRefreshKey, setLibraryRefreshKey] = useState(0);
   const [detailRefreshKey, setDetailRefreshKey] = useState(0);
+  // Library and Discover stay mounted (hidden) after their first visit so switching tabs
+  // never wipes their state or re-fetches behind a loading skeleton.
+  const [discoverVisited, setDiscoverVisited] = useState(false);
+  if (tab === 'discover' && !discoverVisited) setDiscoverVisited(true);
+  const mainRef = useRef<HTMLElement | null>(null);
+  const scrollByTabRef = useRef<Partial<Record<NavTab, number>>>({});
+  const scrollTabRef = useRef<NavTab>(tab);
   const autoConnectAttemptedRef = useRef(false);
   const selectedItemRef = useRef<MediaItem | null>(null);
   const lastDetailContextRef = useRef<{ detailItem: MediaItem; playedItemId: string } | null>(null);
   const isOfflineRef = useRef(false);
 
   selectedItemRef.current = selectedItem;
+
+  // Each tab shares the <main> scroller; restore the position the tab was left at.
+  useLayoutEffect(() => {
+    scrollTabRef.current = tab;
+    if (mainRef.current) mainRef.current.scrollTop = scrollByTabRef.current[tab] ?? 0;
+  }, [tab]);
   isOfflineRef.current = Boolean(session?.offline);
 
   const showToast = useCallback((msg: string) => {
@@ -522,6 +535,8 @@ export const App: React.FC = () => {
     await window.watchTogether.auth.logout();
     setSession(null);
     setTab('home');
+    setDiscoverVisited(false);
+    scrollByTabRef.current = {};
   };
 
   if (booting) {
@@ -864,9 +879,15 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          <main className="min-h-0 flex-1 overflow-y-auto px-7 pt-5">
-            {tab === 'home' &&
-              (isOffline ? (
+          <main
+            ref={mainRef}
+            onScroll={(e) => {
+              scrollByTabRef.current[scrollTabRef.current] = e.currentTarget.scrollTop;
+            }}
+            className="min-h-0 flex-1 overflow-y-auto px-7 pt-5"
+          >
+            <div hidden={tab !== 'home'}>
+              {isOffline ? (
                 <OfflineLibraryView
                   downloads={downloads}
                   serverUrl={session.serverUrl}
@@ -883,25 +904,29 @@ export const App: React.FC = () => {
                   subtitle={partner.librarySubtitle}
                   seerrConnected={session.seerrConnected}
                   refreshKey={libraryRefreshKey}
+                  active={tab === 'home'}
                   tailscale={tailscaleControls}
                   onSelectItem={setSelectedItem}
                 />
-              ))}
-            {tab === 'discover' &&
-              (isOffline ? (
-                <div className="rounded-xl border border-[#242424] bg-[#141414] p-10 text-center">
-                  <WifiOff className="mx-auto h-7 w-7 text-[#555555]" />
-                  <p className="mt-3 text-sm font-medium text-[#CCCCCC]">
-                    Discover requires a server connection
-                  </p>
-                  <p className="mt-1 text-xs text-[#777777]">
-                    Reconnect to browse and request movies or shows, or watch your local files in
-                    Offline Library.
-                  </p>
-                </div>
-              ) : (
+              )}
+            </div>
+            {tab === 'discover' && isOffline && (
+              <div className="rounded-xl border border-[#242424] bg-[#141414] p-10 text-center">
+                <WifiOff className="mx-auto h-7 w-7 text-[#555555]" />
+                <p className="mt-3 text-sm font-medium text-[#CCCCCC]">
+                  Discover requires a server connection
+                </p>
+                <p className="mt-1 text-xs text-[#777777]">
+                  Reconnect to browse and request movies or shows, or watch your local files in
+                  Offline Library.
+                </p>
+              </div>
+            )}
+            {discoverVisited && !isOffline && (
+              <div hidden={tab !== 'discover'}>
                 <DiscoverView seerrConnected={session.seerrConnected} />
-              ))}
+              </div>
+            )}
             {tab === 'downloads' && (
               <DownloadsView
                 downloads={downloads}

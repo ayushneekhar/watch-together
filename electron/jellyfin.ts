@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
 import WebSocket from 'ws';
+import { dedupeHomeData } from '../shared/home-dedupe';
 import { reconnectDelayMs, type SyncPlayServerCommand } from '../shared/syncplay-engine';
 import type { RawJellyfinSession } from '../shared/syncplay-enrichment';
 import { sanitizeEndpointPath } from '../shared/telemetry';
@@ -434,10 +435,11 @@ export class JellyfinClient extends EventEmitter {
     const uid = encodeURIComponent(this.userId);
     const [resumeRes, latestRes, moviesRes, showsRes] = await Promise.all([
       this.request<{ Items: RawBaseItem[] }>(
-        `/Users/${uid}/Items/Resume?Limit=16&Recursive=true&MediaTypes=Video&Fields=Overview,MediaSources,Genres`,
+        // Over-fetch: several episodes of one show collapse into a single card below.
+        `/Users/${uid}/Items/Resume?Limit=40&Recursive=true&MediaTypes=Video&Fields=Overview,MediaSources,Genres`,
       ),
       this.request<RawBaseItem[]>(
-        `/Users/${uid}/Items/Latest?Limit=20&Fields=Overview,MediaSources,Genres&IncludeItemTypes=Movie,Series,Episode`,
+        `/Users/${uid}/Items/Latest?Limit=40&GroupItems=true&Fields=Overview,MediaSources,Genres&IncludeItemTypes=Movie,Series,Episode`,
       ),
       this.request<{ Items: RawBaseItem[] }>(
         `/Users/${uid}/Items?Recursive=true&IncludeItemTypes=Movie&SortBy=DateCreated,SortName&SortOrder=Descending&Limit=80&Fields=Overview,MediaSources,Genres`,
@@ -447,12 +449,12 @@ export class JellyfinClient extends EventEmitter {
       ),
     ]);
 
-    return {
+    return dedupeHomeData({
       continueWatching: (resumeRes.Items || []).map((i) => this.mapItem(i)),
       recentlyAdded: (latestRes || []).map((i) => this.mapItem(i)),
       movies: (moviesRes.Items || []).map((i) => this.mapItem(i)),
       shows: (showsRes.Items || []).map((i) => this.mapItem(i)),
-    };
+    });
   }
 
   /**
