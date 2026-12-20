@@ -15,5 +15,5 @@
     "resolveJsonModule": true,
     "sourceMap": true
   },
-  "include": ["server/src/**/*.ts", "shared/download-utils.ts", "shared/drive.ts", "shared/format.ts", "shared/subtitle-codecs.ts", "shared/telemetry.ts", "shared/voice.ts"]
+  "include": ["server/src/**/*.ts", "shared/download-utils.ts", "shared/drive.ts", "shared/format.ts", "shared/subtitle-codecs.ts", "shared/telemetry.ts", "shared/voice.ts", "shared/room-chat.ts"]
 }

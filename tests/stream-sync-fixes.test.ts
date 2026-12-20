@@ -565,6 +565,7 @@ describe('Stream subtitle cache-flush prevention & mpv stream launch flags', () 
       sendHudVoiceState: vi.fn().mockResolvedValue(undefined),
       sendHudToast: vi.fn().mockResolvedValue(undefined),
       sendHudReaction: vi.fn().mockResolvedValue(undefined),
+      sendHudChat: vi.fn().mockResolvedValue(undefined),
     });
     const companion = new VoiceCompanionController(fakeMpv);
     const forwarded: MpvHudAction[] = [];

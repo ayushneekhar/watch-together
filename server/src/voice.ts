@@ -3,6 +3,16 @@ import type http from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import {
+  normalizeRoomChatText,
+  normalizeRoomClientId,
+  ROOM_CHANNEL_WS_PATH,
+  ROOM_CHAT_CLIENT_MSG_ID_REGEX,
+  ROOM_CHAT_RATE_MAX,
+  ROOM_CHAT_RATE_WINDOW_MS,
+  selectReactionRecipients,
+  type RoomChannelServerMessage,
+} from '../../shared/room-chat';
+import {
   normalizeVoiceDeviceName,
   normalizeVoiceRoomId,
   resolveVoiceReaction,
@@ -27,14 +37,23 @@ export interface VoiceSignalingServerOptions {
   heartbeatTimeoutMs?: number;
 }
 
+type PeerMode = 'voice' | 'room';
+
 interface ConnectedVoicePeer {
   ws: WebSocket;
   roomId: string;
+  /** `voice`: WebRTC voice member (presence, signaling). `room`: chat/reactions channel only. */
+  mode: PeerMode;
+  /** `${userId}:${clientId}` when the app sent a clientId; used to dedupe reaction delivery. */
+  clientKey: string | null;
   info: VoicePeerInfo;
   lastPongAt: number;
   reactionTimestamps: number[];
+  chatTimestamps: number[];
   cleanedUp: boolean;
 }
+
+type OutboundMessage = VoiceServerMessage | RoomChannelServerMessage;
 
 function writeUpgradeHttpError(
   socket: Duplex,
@@ -83,7 +102,10 @@ function clonePeerInfo(info: VoicePeerInfo): VoicePeerInfo {
 export class VoiceSignalingServer {
   private readonly auth: VoiceAuthProvider;
   private readonly wss: WebSocketServer;
+  /** Voice members per room (drives presence, signaling and peer events). */
   private readonly rooms = new Map<string, Map<string, ConnectedVoicePeer>>();
+  /** Room-channel (chat + reactions) connections per room. */
+  private readonly channelRooms = new Map<string, Map<string, ConnectedVoicePeer>>();
   private readonly heartbeatIntervalMs: number;
   private readonly heartbeatTimeoutMs: number;
   private heartbeatTimer: NodeJS.Timeout | null = null;
@@ -136,7 +158,9 @@ export class VoiceSignalingServer {
     }
 
     const pathname = url.pathname.replace(/\/+$/, '') || '/';
-    if (pathname !== '/api/voice/ws') {
+    const mode: PeerMode | null =
+      pathname === '/api/voice/ws' ? 'voice' : pathname === ROOM_CHANNEL_WS_PATH ? 'room' : null;
+    if (!mode) {
       writeUpgradeHttpError(socket, 404, 'Not Found', 'WebSocket endpoint not found');
       return;
     }
@@ -166,9 +190,11 @@ export class VoiceSignalingServer {
     }
 
     const deviceName = normalizeVoiceDeviceName(url.searchParams.get('deviceName'));
+    const clientId = normalizeRoomClientId(url.searchParams.get('clientId'));
+    const clientKey = clientId ? `${user.userId}:${clientId}` : null;
 
     this.wss.handleUpgrade(req, socket, head, (ws) => {
-      this.registerPeer(ws, roomId, user!, deviceName);
+      this.registerPeer(ws, roomId, user!, deviceName, mode, clientKey);
     });
   }
 
@@ -186,6 +212,8 @@ export class VoiceSignalingServer {
     roomId: string,
     user: AuthenticatedUser,
     deviceName: string,
+    mode: PeerMode,
+    clientKey: string | null,
   ): void {
     const peerId = crypto.randomUUID();
     const info: VoicePeerInfo = {
@@ -201,16 +229,39 @@ export class VoiceSignalingServer {
     const peer: ConnectedVoicePeer = {
       ws,
       roomId,
+      mode,
+      clientKey,
       info,
       lastPongAt: Date.now(),
       reactionTimestamps: [],
+      chatTimestamps: [],
       cleanedUp: false,
     };
 
-    let room = this.rooms.get(roomId);
+    ws.on('pong', () => {
+      peer.lastPongAt = Date.now();
+    });
+    ws.on('message', (data) => {
+      this.handleMessage(peer, data);
+    });
+    ws.on('close', () => {
+      this.cleanupPeer(peer);
+    });
+    ws.on('error', () => {
+      this.cleanupPeer(peer);
+    });
+
+    const roomsForMode = mode === 'voice' ? this.rooms : this.channelRooms;
+    let room = roomsForMode.get(roomId);
     if (!room) {
       room = new Map();
-      this.rooms.set(roomId, room);
+      roomsForMode.set(roomId, room);
+    }
+
+    if (mode === 'room') {
+      room.set(peerId, peer);
+      this.sendJson(ws, { type: 'welcome', peerId, roomId });
+      return;
     }
 
     const existingPeers = Array.from(room.values()).map((existing) => clonePeerInfo(existing.info));
@@ -226,22 +277,6 @@ export class VoiceSignalingServer {
     this.broadcastToOthers(roomId, peerId, {
       type: 'peer-joined',
       peer: clonePeerInfo(info),
-    });
-
-    ws.on('pong', () => {
-      peer.lastPongAt = Date.now();
-    });
-
-    ws.on('message', (data) => {
-      this.handleMessage(peer, data);
-    });
-
-    ws.on('close', () => {
-      this.cleanupPeer(peer);
-    });
-
-    ws.on('error', () => {
-      this.cleanupPeer(peer);
     });
   }
 
@@ -283,6 +318,19 @@ export class VoiceSignalingServer {
     if (msgType === 'ping') {
       peer.lastPongAt = Date.now();
       this.sendJson(peer.ws, { type: 'pong' });
+      return;
+    }
+
+    if (msgType === 'chat') {
+      this.handleChat(peer, msg);
+      return;
+    }
+
+    if (peer.mode === 'room' && msgType !== 'reaction') {
+      this.sendJson(peer.ws, {
+        type: 'error',
+        message: `Unsupported room channel message type: ${String(msgType)}`,
+      });
       return;
     }
 
@@ -331,7 +379,7 @@ export class VoiceSignalingServer {
       }
       peer.reactionTimestamps.push(now);
 
-      this.broadcastToOthers(peer.roomId, peer.info.peerId, {
+      this.relayReaction(peer, {
         type: 'reaction',
         peerId: peer.info.peerId,
         userId: peer.info.userId,
@@ -404,18 +452,95 @@ export class VoiceSignalingServer {
     });
   }
 
+  private handleChat(peer: ConnectedVoicePeer, msg: Record<string, unknown>): void {
+    const clientMsgId =
+      typeof msg.clientMsgId === 'string' && ROOM_CHAT_CLIENT_MSG_ID_REGEX.test(msg.clientMsgId)
+        ? msg.clientMsgId
+        : undefined;
+    const text = normalizeRoomChatText(msg.text);
+    if (!text) {
+      this.sendJson(peer.ws, {
+        type: 'error',
+        message: 'chat message requires non-empty text',
+        ...(clientMsgId ? { clientMsgId } : {}),
+      });
+      return;
+    }
+
+    const now = Date.now();
+    peer.chatTimestamps = peer.chatTimestamps.filter((ts) => now - ts < ROOM_CHAT_RATE_WINDOW_MS);
+    if (peer.chatTimestamps.length >= ROOM_CHAT_RATE_MAX) {
+      this.sendJson(peer.ws, {
+        type: 'error',
+        message: 'Chat rate limit exceeded',
+        ...(clientMsgId ? { clientMsgId } : {}),
+      });
+      return;
+    }
+    peer.chatTimestamps.push(now);
+
+    const id = crypto.randomUUID();
+    const sentAt = new Date(now).toISOString();
+    const serialized = JSON.stringify({
+      type: 'chat',
+      id,
+      peerId: peer.info.peerId,
+      userId: peer.info.userId,
+      userName: peer.info.userName,
+      text,
+      sentAt,
+      ...(clientMsgId ? { clientMsgId } : {}),
+    } satisfies RoomChannelServerMessage);
+
+    // Chat goes to room-channel connections only (voice-only clients don't speak this type),
+    // skipping the sender's own app instance.
+    const channel = this.channelRooms.get(peer.roomId);
+    if (channel) {
+      for (const target of channel.values()) {
+        if (target === peer) continue;
+        if (peer.clientKey && target.clientKey === peer.clientKey) continue;
+        if (target.ws.readyState === WebSocket.OPEN) target.ws.send(serialized);
+      }
+    }
+    if (clientMsgId) {
+      this.sendJson(peer.ws, { type: 'chat-ack', clientMsgId, id, sentAt });
+    }
+  }
+
+  /** Deliver a reaction once per app instance across voice and room-channel connections. */
+  private relayReaction(sender: ConnectedVoicePeer, message: OutboundMessage): void {
+    const voicePeers = this.rooms.get(sender.roomId);
+    const channelPeers = this.channelRooms.get(sender.roomId);
+    const all = [
+      ...(voicePeers ? Array.from(voicePeers.values()) : []),
+      ...(channelPeers ? Array.from(channelPeers.values()) : []),
+    ];
+    const byId = new Map(all.map((p) => [p.info.peerId, p]));
+    const recipients = selectReactionRecipients(
+      { peerId: sender.info.peerId, clientKey: sender.clientKey },
+      all.map((p) => ({ peerId: p.info.peerId, clientKey: p.clientKey, mode: p.mode })),
+    );
+    const serialized = JSON.stringify(message);
+    for (const peerId of recipients) {
+      const target = byId.get(peerId);
+      if (target && target.ws.readyState === WebSocket.OPEN) target.ws.send(serialized);
+    }
+  }
+
   private cleanupPeer(peer: ConnectedVoicePeer): void {
     if (peer.cleanedUp) return;
     peer.cleanedUp = true;
 
-    const room = this.rooms.get(peer.roomId);
+    const roomsForMode = peer.mode === 'voice' ? this.rooms : this.channelRooms;
+    const room = roomsForMode.get(peer.roomId);
     if (!room) return;
 
     room.delete(peer.info.peerId);
     if (room.size === 0) {
-      this.rooms.delete(peer.roomId);
+      roomsForMode.delete(peer.roomId);
       return;
     }
+    if (peer.mode === 'room') return;
 
     this.broadcastToOthers(peer.roomId, peer.info.peerId, {
       type: 'peer-left',
@@ -439,7 +564,7 @@ export class VoiceSignalingServer {
     }
   }
 
-  private sendJson(ws: WebSocket, message: VoiceServerMessage): void {
+  private sendJson(ws: WebSocket, message: OutboundMessage): void {
     if (ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(message));
     }
@@ -448,7 +573,7 @@ export class VoiceSignalingServer {
   private startHeartbeat(): void {
     this.heartbeatTimer = setInterval(() => {
       const now = Date.now();
-      for (const room of this.rooms.values()) {
+      for (const room of [...this.rooms.values(), ...this.channelRooms.values()]) {
         for (const peer of Array.from(room.values())) {
           if (now - peer.lastPongAt > this.heartbeatTimeoutMs) {
             peer.ws.terminate();
@@ -483,7 +608,7 @@ export class VoiceSignalingServer {
       this.attachedServer = null;
     }
 
-    for (const room of this.rooms.values()) {
+    for (const room of [...this.rooms.values(), ...this.channelRooms.values()]) {
       for (const peer of room.values()) {
         peer.cleanedUp = true;
         try {
@@ -494,6 +619,7 @@ export class VoiceSignalingServer {
       }
     }
     this.rooms.clear();
+    this.channelRooms.clear();
 
     await new Promise<void>((resolve) => {
       this.wss.close(() => resolve());

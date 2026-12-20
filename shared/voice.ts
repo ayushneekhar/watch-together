@@ -247,6 +247,7 @@ export function buildVoiceWsUrl(
   roomId: string,
   token: string,
   deviceName?: string,
+  clientId?: string,
 ): string {
   const base = transcoderUrl.trim().replace(/\/+$/, '');
   const url = new URL(`${base}/api/voice/ws`);
@@ -258,6 +259,9 @@ export function buildVoiceWsUrl(
   url.searchParams.set('roomId', roomId);
   url.searchParams.set('token', token);
   url.searchParams.set('deviceName', normalizeVoiceDeviceName(deviceName));
+  // Identifies this app instance so the server can deliver reactions once per app
+  // (via the room channel) instead of once per socket.
+  if (clientId) url.searchParams.set('clientId', clientId);
   return url.toString();
 }
 

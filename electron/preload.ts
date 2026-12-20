@@ -102,6 +102,7 @@ const api: WatchTogetherApi = {
     syncHudState: (state) => ipcRenderer.invoke('voice:syncHudState', state),
     pushHudToast: (toast) => ipcRenderer.invoke('voice:pushHudToast', toast),
     pushHudReaction: (reaction) => ipcRenderer.invoke('voice:pushHudReaction', reaction),
+    pushHudChat: (chat) => ipcRenderer.invoke('voice:pushHudChat', chat),
     reportPartnerAudio: (sample) => ipcRenderer.invoke('voice:reportPartnerAudio', sample),
     onHudAction: (cb) => subscribe<MpvHudAction>('voice:hudAction', cb),
   },

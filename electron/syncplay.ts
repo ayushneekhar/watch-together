@@ -41,7 +41,7 @@ import {
   type JellyfinPlayQueueUpdate,
   type JellyfinRawGroupInfo,
 } from './jellyfin';
-import type { MpvController } from './mpv';
+import type { MpvController, MpvExitReason } from './mpv';
 import type { AppStorage } from './storage';
 import type { TelemetryLogger } from './telemetry';
 
@@ -51,6 +51,37 @@ function formatSubtitleLabel(stream: MediaStreamInfo): string {
     stream.title ||
     (stream.language ? stream.language.toUpperCase() : `Track ${stream.index}`)
   );
+}
+
+export type MpvExitRoomSkipReason =
+  | 'not_user_quit'
+  | 'not_in_room'
+  | 'mpv_transition'
+  | 'loading_queue_item'
+  | 'waiting_for_download'
+  | 'player_running';
+
+/**
+ * Decide whether an mpv exit should make the user leave their SyncPlay room.
+ * Only a direct user close (`q` / `Q` / window close) does; internal restarts, item/source
+ * switches, download/stream prompts, EOF auto-close and crashes never do.
+ */
+export function shouldAutoLeaveRoomOnMpvExit(input: {
+  reason: MpvExitReason | undefined;
+  inRoom: boolean;
+  mpvTransitionActive: boolean;
+  loadingQueueItem: boolean;
+  waitingForDownload: boolean;
+  playerRunning: boolean;
+}): { leave: true } | { leave: false; skipReason: MpvExitRoomSkipReason } {
+  if (input.reason !== 'user-quit') return { leave: false, skipReason: 'not_user_quit' };
+  if (!input.inRoom) return { leave: false, skipReason: 'not_in_room' };
+  if (input.mpvTransitionActive) return { leave: false, skipReason: 'mpv_transition' };
+  if (input.loadingQueueItem) return { leave: false, skipReason: 'loading_queue_item' };
+  if (input.waitingForDownload) return { leave: false, skipReason: 'waiting_for_download' };
+  // A replacement mpv is already up (e.g. a racing restart): the room is still in use.
+  if (input.playerRunning) return { leave: false, skipReason: 'player_running' };
+  return { leave: true };
 }
 
 export class SyncPlayManager extends EventEmitter {
@@ -96,6 +127,8 @@ export class SyncPlayManager extends EventEmitter {
   private lastDriftLogMs = 0;
   /** Holds off runDriftCheck() while a local mpv seek debounce or outgoing /SyncPlay/Seek is in flight. */
   private localSeekGuardUntilMs = 0;
+  /** >0 while Watch Together itself is stopping/restarting mpv (item or source switch, Stop). */
+  private mpvTransitionDepth = 0;
 
   constructor(
     private readonly jellyfin: JellyfinClient,
@@ -335,7 +368,9 @@ export class SyncPlayManager extends EventEmitter {
         positionSec: number;
         durationSec?: number;
         ended?: boolean;
+        reason?: MpvExitReason;
       }) => {
+        this.handleMpvExitRoomMembership(info.reason);
         this.resetSubtitleTracking();
         const p = this.reportStopped(
           info.itemId,
@@ -351,6 +386,33 @@ export class SyncPlayManager extends EventEmitter {
         });
       },
     );
+  }
+
+  /**
+   * The user closed mpv directly (`q` / `Q` / window close) while in a room: leave the SyncPlay
+   * group so partners and the app stop showing them as present. Internal restarts (item/source
+   * switches, Stop commands, download/stream prompts) never trigger this.
+   */
+  private handleMpvExitRoomMembership(reason: MpvExitReason | undefined): void {
+    const decision = shouldAutoLeaveRoomOnMpvExit({
+      reason,
+      inRoom: this.state.inGroup || Boolean(this.engine.getStickyGroupId()),
+      mpvTransitionActive: this.mpvTransitionDepth > 0,
+      loadingQueueItem: this.loadingQueueItem,
+      waitingForDownload: Boolean(this.state.waitingForDownloadItem),
+      playerRunning: this.mpv.isRunning(),
+    });
+    if (!decision.leave) {
+      if (reason === 'user-quit' && decision.skipReason !== 'not_in_room') {
+        this.telemetry?.log('syncplay', 'syncplay.mpv_quit_kept_room', {
+          groupId: this.state.groupId,
+          skipReason: decision.skipReason,
+        });
+      }
+      return;
+    }
+    this.telemetry?.log('syncplay', 'syncplay.mpv_quit_leave', { groupId: this.state.groupId });
+    void this.leaveGroup('Left room — player closed').catch(() => {});
   }
 
   async syncClock(): Promise<void> {
@@ -896,10 +958,10 @@ export class SyncPlayManager extends EventEmitter {
     this.emitState();
   }
 
-  async leaveGroup(): Promise<void> {
+  async leaveGroup(message = 'Left Watch Together room'): Promise<void> {
     const joined = this.state.inGroup || Boolean(this.engine.getStickyGroupId());
     this.engine.markIntentionalLeave();
-    this.resetRoom('Left Watch Together room');
+    this.resetRoom(message);
     if (joined) await this.jellyfin.syncPlayLeave().catch(() => {});
     void this.refreshGroups();
   }
@@ -1395,7 +1457,9 @@ export class SyncPlayManager extends EventEmitter {
           void this.mpv.showOsd('Watch Together · Synced seek', 1200);
         }
       } else if (plan.command === 'Stop') {
+        this.mpvTransitionDepth++;
         await this.mpv.stop().catch(() => {});
+        this.mpvTransitionDepth--;
         this.state.groupState = 'Idle';
         this.state.driftSec = 0;
         this.state.correctionMode = 'none';
@@ -2037,15 +2101,21 @@ export class SyncPlayManager extends EventEmitter {
       localSubtitles.push(sub);
     }
 
-    await this.mpv.open({
-      itemId: params.item.id,
-      title,
-      source,
-      sourceMode,
-      startSec: params.startSec,
-      startPaused: params.startPaused,
-      externalSubtitles: localSubtitles.map((s) => s.filePath),
-    });
+    // Restarting mpv for a new item/source is internal: its exit must never leave the room.
+    this.mpvTransitionDepth++;
+    try {
+      await this.mpv.open({
+        itemId: params.item.id,
+        title,
+        source,
+        sourceMode,
+        startSec: params.startSec,
+        startPaused: params.startPaused,
+        externalSubtitles: localSubtitles.map((s) => s.filePath),
+      });
+    } finally {
+      this.mpvTransitionDepth--;
+    }
 
     // Register after open(): stopping the previous mpv emits 'exit', which resets tracking
     this.resetSubtitleTracking();

@@ -6,6 +6,7 @@ import path from 'node:path';
 import { isJellyfinAuthError, resolveStartupSession } from '../shared/offline-mode';
 import type {
   MpvHudAction,
+  MpvHudChat,
   MpvHudReaction,
   MpvHudToast,
   MpvHudVoiceState,
@@ -682,6 +683,10 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle('voice:pushHudReaction', (_evt, reaction: MpvHudReaction) => {
     voiceCompanion.pushHudReaction(reaction);
+  });
+  ipcMain.handle('voice:pushHudChat', (_evt, chat: MpvHudChat) => {
+    if (!chat || typeof chat.text !== 'string' || typeof chat.senderName !== 'string') return;
+    voiceCompanion.pushHudChat(chat);
   });
   ipcMain.handle(
     'voice:reportPartnerAudio',

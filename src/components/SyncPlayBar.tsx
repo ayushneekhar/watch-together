@@ -4,6 +4,7 @@ import {
   Check,
   Loader2,
   LogOut,
+  MessageCircle,
   Mic,
   MicOff,
   MoreHorizontal,
@@ -22,7 +23,9 @@ import { dedupeStreamSubtitleTracks } from '../../shared/subtitle-tracks';
 import { formatDisplayName, getRoomLocalCopyBadge } from '../../shared/syncplay-enrichment';
 import type { DownloadEntry, MpvTrack, PlayerState, SyncPlayState } from '../../shared/types';
 import { VOICE_REACTIONS } from '../../shared/voice';
+import type { RoomChatController } from '../voice/useRoomChat';
 import type { VoiceController } from '../voice/useVoiceChat';
+import { RoomChatPanel } from './RoomChatPanel';
 
 interface SyncPlayBarProps {
   player: PlayerState;
@@ -31,9 +34,10 @@ interface SyncPlayBarProps {
   currentUsername?: string;
   offline?: boolean;
   voice: VoiceController;
+  chat: RoomChatController;
 }
 
-type OpenPopover = 'audio' | 'subs' | 'voice' | 'more' | null;
+type OpenPopover = 'audio' | 'subs' | 'voice' | 'chat' | 'more' | null;
 
 function formatVoicePresenceLabel(names: string[]): string {
   const formatted = Array.from(
@@ -71,6 +75,7 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
   currentUsername,
   offline = false,
   voice,
+  chat,
 }) => {
   const [openPopover, setOpenPopover] = useState<OpenPopover>(null);
   const actionsRef = useRef<HTMLDivElement | null>(null);
@@ -86,6 +91,19 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
   }, [isInVoice, openPopover]);
 
   const { refreshDevices } = voice;
+  const { setOpen: setChatOpen } = chat;
+  const chatOpen = openPopover === 'chat';
+
+  // Unread count resets while the chat popover is open
+  useEffect(() => {
+    setChatOpen(chatOpen);
+  }, [chatOpen, setChatOpen]);
+
+  useEffect(() => {
+    if (!chat.available && openPopover === 'chat') {
+      setOpenPopover(null);
+    }
+  }, [chat.available, openPopover]);
 
   useEffect(() => {
     if (!openPopover) return;
@@ -389,6 +407,32 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
 
           {hasTrackButtons && (canUseVoice || hasMoreMenu) && (
             <div className="mx-1 h-4 w-px bg-[#262626]" />
+          )}
+
+          {/* Room chat popover (works without joining voice) */}
+          {chat.available && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => togglePopover('chat')}
+                className={`relative flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${
+                  chatOpen
+                    ? 'bg-[#1F1F1F] text-[#F5F5F5]'
+                    : 'text-[#A8A8A8] hover:bg-[#1F1F1F] hover:text-[#F5F5F5]'
+                }`}
+                title={chat.unread > 0 ? `Room chat · ${chat.unread} unread` : 'Room chat'}
+              >
+                <MessageCircle className="h-4 w-4" />
+                {!chatOpen && chat.unread > 0 && (
+                  <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#3DDC97] px-1 text-[9.5px] font-semibold leading-none text-black">
+                    {chat.unread > 99 ? '99+' : chat.unread}
+                  </span>
+                )}
+              </button>
+              {chatOpen && (
+                <RoomChatPanel chat={chat} onReaction={voice.sendReaction} isMac={isMac} />
+              )}
+            </div>
           )}
 
           {/* Single-state VoiceCluster */}
