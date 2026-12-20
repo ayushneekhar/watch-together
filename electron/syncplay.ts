@@ -742,11 +742,7 @@ export class SyncPlayManager extends EventEmitter {
     if (!local && !this.allowedStreamItemIds.has(opts.itemId)) {
       const item = await this.jellyfin.getItem(opts.itemId);
       const mbps = await this.jellyfin.measureThroughputMbps(item.id);
-      const advice = evaluatePlaybackRecommendation({
-        measuredMbps: mbps,
-        fileSizeBytes: item.fileSizeBytes,
-        runtimeTicks: item.runtimeTicks,
-      });
+      const advice = evaluatePlaybackRecommendation({ ...item, measuredMbps: mbps });
 
       if (advice.recommendation === 'stream' && settings.autoStreamOnFastConnection) {
         // Fast connection: stream immediately without interrupting the user
@@ -1169,11 +1165,7 @@ export class SyncPlayManager extends EventEmitter {
 
       if (!local && !this.allowedStreamItemIds.has(itemId)) {
         const mbps = await this.jellyfin.measureThroughputMbps(item.id);
-        const advice = evaluatePlaybackRecommendation({
-          measuredMbps: mbps,
-          fileSizeBytes: item.fileSizeBytes,
-          runtimeTicks: item.runtimeTicks,
-        });
+        const advice = evaluatePlaybackRecommendation({ ...item, measuredMbps: mbps });
         const settings = this.storage.getSettings();
         if (advice.recommendation === 'stream' && settings.autoStreamOnFastConnection) {
           this.allowedStreamItemIds.add(itemId);

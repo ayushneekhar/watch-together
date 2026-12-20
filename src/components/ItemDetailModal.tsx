@@ -15,8 +15,10 @@ import {
   getDownloadProgressView,
   isActiveDownloadStatus,
 } from '../../shared/download-phases';
+import { availableQualities, resolveQuality } from '../../shared/quality';
 import { ticksToSeconds } from '../../shared/syncplay-engine';
 import type { DownloadEntry, MediaItem, QualityProfile } from '../../shared/types';
+import { useDownloadQuality } from './useDownloadQuality';
 
 interface ItemDetailModalProps {
   item: MediaItem;
@@ -51,10 +53,10 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
   onWatchTogether,
 }) => {
   const [detail, setDetail] = useState<MediaItem>(item);
-  const [quality, setQuality] = useState<QualityProfile>(defaultQuality);
   const [seasons, setSeasons] = useState<MediaItem[]>([]);
   const [selectedSeasonId, setSelectedSeasonId] = useState<string>('');
   const [episodes, setEpisodes] = useState<MediaItem[]>([]);
+  const { options, quality, setQuality } = useDownloadQuality(detail, defaultQuality, episodes);
   const [loadingEpisodes, setLoadingEpisodes] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -245,7 +247,7 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                   Download Quality
                 </div>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  {QUALITY_OPTIONS.map((opt) => {
+                  {QUALITY_OPTIONS.filter((opt) => options.includes(opt.value)).map((opt) => {
                     const selected = quality === opt.value;
                     const estBytes = estimateQualitySizeBytes(
                       opt.value,
@@ -256,6 +258,7 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                       <button
                         key={opt.value}
                         type="button"
+                        aria-pressed={selected}
                         onClick={() => setQuality(opt.value)}
                         className={`rounded-lg border px-3 py-2 text-left transition-colors ${
                           selected
@@ -430,6 +433,7 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
               ) : (
                 <div className="space-y-2">
                   {episodes.map((ep) => {
+                    const epQuality = resolveQuality(quality, availableQualities(ep));
                     const epDl = getDownloadForItem(ep.id);
                     const epDone = epDl?.status === 'completed';
                     const epBusy =
@@ -524,13 +528,13 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                                 type="button"
                                 onClick={() =>
                                   runAction(`dl-${ep.id}`, async () => {
-                                    await onStartDownload(ep.id, quality);
+                                    await onStartDownload(ep.id, epQuality);
                                   })
                                 }
                                 className="flex items-center gap-1.5 rounded-lg border border-[#2E2E2E] bg-[#141414] px-3 py-1.5 text-xs font-medium text-[#F5F5F5] hover:border-[#3DDC97]"
                               >
                                 <Download className="h-3.5 w-3.5" />
-                                Download
+                                Download{epQuality !== quality ? ' (Original)' : ''}
                               </button>
                               <button
                                 type="button"

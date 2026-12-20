@@ -501,8 +501,8 @@ export const App: React.FC = () => {
   }, [booting, refreshTailscaleStatus, settings, showToast]);
 
   const handleStartDownload = async (itemId: string, quality: QualityProfile) => {
-    await window.watchTogether.downloads.start({ itemId, quality });
-    showToast(`Added to Downloads (${quality})`);
+    const entry = await window.watchTogether.downloads.start({ itemId, quality });
+    showToast(`Added to Downloads (${entry.quality})`);
   };
 
   const handleLinkFile = async (itemId: string): Promise<boolean> => {
@@ -965,6 +965,7 @@ export const App: React.FC = () => {
       {/* Item Detail Modal */}
       {selectedItem && (
         <ItemDetailModal
+          key={selectedItem.id}
           item={selectedItem}
           downloads={downloads}
           defaultQuality={settings.defaultQuality}
@@ -994,6 +995,7 @@ export const App: React.FC = () => {
       {/* Missing Download Prompt during SyncPlay */}
       {syncPlay.waitingForDownloadItem && (
         <MissingDownloadModal
+          key={syncPlay.waitingForDownloadItem.id}
           item={syncPlay.waitingForDownloadItem}
           defaultQuality={settings.defaultQuality}
           advice={syncPlay.connectionAdvice}

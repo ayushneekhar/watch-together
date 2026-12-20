@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { Download, Gauge, Link2, Radio, X } from 'lucide-react';
 import { estimateQualitySizeBytes, formatBytes } from '../../shared/format';
 import type { ConnectionAdvice, MediaItem, QualityProfile } from '../../shared/types';
+import { useDownloadQuality } from './useDownloadQuality';
 
 interface MissingDownloadModalProps {
   item: MediaItem;
@@ -24,16 +25,8 @@ export const MissingDownloadModal: React.FC<MissingDownloadModalProps> = ({
   onStreamFallback,
   onDismiss,
 }) => {
-  const [quality, setQuality] = useState<QualityProfile>(
-    advice?.suggestedQuality || defaultQuality,
-  );
+  const { options, quality, setQuality } = useDownloadQuality(item, defaultQuality);
   const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    if (advice?.suggestedQuality) {
-      setQuality(advice.suggestedQuality);
-    }
-  }, [advice?.suggestedQuality]);
 
   const recommendStream = advice?.recommendation === 'stream';
 
@@ -80,12 +73,13 @@ export const MissingDownloadModal: React.FC<MissingDownloadModalProps> = ({
         </p>
 
         <div className="mt-4 grid grid-cols-2 gap-2">
-          {(['540p', '720p', '1080p', 'original'] as QualityProfile[]).map((q) => {
+          {options.map((q) => {
             const est = estimateQualitySizeBytes(q, item.runtimeTicks, item.fileSizeBytes);
             return (
               <button
                 key={q}
                 type="button"
+                aria-pressed={quality === q}
                 onClick={() => setQuality(q)}
                 className={`rounded-lg border px-2.5 py-2 text-left text-xs font-medium ${
                   quality === q
@@ -182,7 +176,7 @@ export const MissingDownloadModal: React.FC<MissingDownloadModalProps> = ({
                 className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#3DDC97] px-4 py-2.5 text-xs font-semibold text-black hover:bg-[#2EC584] disabled:opacity-50"
               >
                 <Download className="h-4 w-4" />
-                Download First ({quality} · Recommended)
+                Download First ({quality})
               </button>
 
               <button

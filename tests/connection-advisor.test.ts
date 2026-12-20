@@ -44,6 +44,21 @@ describe('evaluatePlaybackRecommendation', () => {
     expect(advice.suggestedQuality).toBe('1080p');
   });
 
+  it.each([null, 14])('clamps advice for cropped 720p sources at %s Mbps', (measuredMbps) => {
+    const advice = evaluatePlaybackRecommendation({ measuredMbps, width: 1280, height: 536 });
+    expect(advice.suggestedQuality).toBe('original');
+    expect(advice.reason).not.toContain('1080p');
+  });
+
+  it('keeps a compatible suggestion and clamps an oversized one on SD sources', () => {
+    const source = { width: 720, height: 480 };
+    expect(evaluatePlaybackRecommendation({ ...source, measuredMbps: 2 }).suggestedQuality)
+      .toBe('540p');
+    const advice = evaluatePlaybackRecommendation({ ...source, measuredMbps: 5 });
+    expect(advice.suggestedQuality).toBe('original');
+    expect(advice.reason).not.toContain('720p');
+  });
+
   it('recommends downloading for huge 4K remux even on 40 Mbps connection', () => {
     // 50 GB 2-hour movie = ~58 Mbps bitrate -> needs > 125 Mbps to direct-stream safely
     const advice = evaluatePlaybackRecommendation({

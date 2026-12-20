@@ -235,6 +235,21 @@ describe('DownloadManager Smart Downloads & Free Up Watched disk safety', () => 
     expect(dm.list().map((e) => e.id).sort()).toEqual(['app-unwatched', 'linked-watched']);
   });
 
+  it('deduplicates an oversized download request against the existing original', async () => {
+    const baseDir = makeTempDir();
+    const storage = new AppStorage(baseDir);
+    const filePath = path.join(baseDir, 'original.mkv');
+    fs.writeFileSync(filePath, 'existing episode');
+    storage.saveDownloads([makeEntry({ itemId: 'ep-1', quality: 'original', filePath })]);
+    const jellyfin = {
+      getItem: async () => ({ ...makeEpisode('ep-1', 2, 1), width: 1280, height: 536 }),
+    };
+    const dm = new DownloadManager(storage, jellyfin as never);
+    const entry = await dm.startDownload('ep-1', '1080p');
+    expect(entry).toMatchObject({ quality: 'original', filePath, status: 'completed' });
+    expect(dm.list()).toHaveLength(1);
+  });
+
   it('runSmartDownloadsPass auto-deletes expired watched downloads (skipping isLinked) and queues next N episodes', async () => {
     const baseDir = makeTempDir();
     const now = 50 * DAY_MS;

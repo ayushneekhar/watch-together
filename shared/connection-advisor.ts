@@ -1,3 +1,4 @@
+import { availableQualities, resolveQuality } from './quality';
 import { TICKS_PER_SECOND, type QualityProfile } from './types';
 
 export interface ConnectionAdvice {
@@ -16,9 +17,12 @@ export function evaluatePlaybackRecommendation(params: {
   measuredMbps: number | null;
   fileSizeBytes?: number;
   runtimeTicks?: number;
+  width?: number;
+  height?: number;
 }): ConnectionAdvice {
   const { measuredMbps, fileSizeBytes, runtimeTicks } = params;
 
+  const options = availableQualities(params);
   let itemBitrateMbps: number | null = null;
   if (fileSizeBytes && fileSizeBytes > 0 && runtimeTicks && runtimeTicks > 0) {
     const durationSec = runtimeTicks / TICKS_PER_SECOND;
@@ -32,7 +36,7 @@ export function evaluatePlaybackRecommendation(params: {
       measuredMbps: null,
       itemBitrateMbps,
       recommendation: 'download',
-      suggestedQuality: '1080p',
+      suggestedQuality: resolveQuality('1080p', options),
       reason: 'Could not measure server speed — downloading first avoids buffering.',
     };
   }
@@ -51,8 +55,11 @@ export function evaluatePlaybackRecommendation(params: {
     };
   }
 
-  const suggestedQuality: QualityProfile =
-    roundedMbps < 3 ? '540p' : roundedMbps < 8 ? '720p' : '1080p';
+  const suggestedQuality = resolveQuality(
+    roundedMbps < 3 ? '540p' : roundedMbps < 8 ? '720p' : '1080p',
+    options,
+  );
+  const copy = suggestedQuality === 'original' ? 'the original file' : `a ${suggestedQuality} copy`;
   return {
     measuredMbps: roundedMbps,
     itemBitrateMbps,
@@ -60,6 +67,6 @@ export function evaluatePlaybackRecommendation(params: {
     suggestedQuality,
     reason: `Server throughput is ~${roundedMbps} Mbps${
       itemBitrateMbps ? ` (video is ~${itemBitrateMbps} Mbps)` : ''
-    } — downloading a ${suggestedQuality} copy first will prevent buffering.`,
+    } — downloading ${copy} first will prevent buffering.`,
   };
 }

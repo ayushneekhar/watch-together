@@ -15,6 +15,7 @@ import {
 } from '../shared/download-phases';
 import { isTrustedDriveDownloadUrl, parseDriveConfirmPage } from '../shared/drive';
 import { matchFileToLibrary } from '../shared/file-matcher';
+import { availableQualities, resolveQuality } from '../shared/quality';
 import { normalizeLanguage } from '../shared/subtitle-tracks';
 import {
   WATCHED_THRESHOLD_RATIO,
@@ -482,7 +483,10 @@ export class DownloadManager extends EventEmitter {
     }
   }
 
-  async startDownload(itemId: string, quality: QualityProfile): Promise<DownloadEntry> {
+  async startDownload(itemId: string, requested: QualityProfile): Promise<DownloadEntry> {
+    const item = await this.jellyfin.getItem(itemId);
+    const quality = resolveQuality(requested, availableQualities(item));
+
     // Deduplicate active or already-completed same item + quality
     for (const existing of this.entries.values()) {
       if (existing.itemId === itemId && existing.quality === quality) {
@@ -504,7 +508,6 @@ export class DownloadManager extends EventEmitter {
       }
     }
 
-    const item = await this.jellyfin.getItem(itemId);
     const settings = this.storage.getSettings();
     const ext = quality === 'original' ? (item.container?.split(',')[0] || 'mkv') : 'mkv';
     const filePath = buildDownloadFilePath({
