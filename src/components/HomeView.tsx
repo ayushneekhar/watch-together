@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Film, Loader2, Plus, RefreshCw, Search, Tv, X } from 'lucide-react';
+import { pickHeroItems } from '../../shared/home-hero';
 import { isLikelyTailscaleUrl } from '../../shared/offline-mode';
 import type {
   DownloadEntry,
@@ -9,6 +10,7 @@ import type {
   SeerrItem,
 } from '../../shared/types';
 import { DragScrollRow } from './DragScrollRow';
+import { HeroSection } from './HeroSection';
 import { PosterCard } from './PosterCard';
 import { SeerrRequestModal } from './SeerrRequestModal';
 import {
@@ -22,6 +24,8 @@ interface HomeViewProps {
   subtitle: string;
   seerrConnected: boolean;
   refreshKey?: number;
+  /** False while another tab is showing; the view stays mounted so switching back is instant. */
+  active?: boolean;
   tailscale: TailscaleControlProps;
   onSelectItem: (item: MediaItem) => void;
 }
@@ -45,6 +49,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   subtitle,
   seerrConnected,
   refreshKey = 0,
+  active = true,
   tailscale,
   onSelectItem,
 }) => {
@@ -60,16 +65,25 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const [selectedSeerrDetail, setSelectedSeerrDetail] = useState<SeerrDetail | null>(null);
   const [loadingSeerrDetail, setLoadingSeerrDetail] = useState(false);
 
+  const loadSeqRef = useRef(0);
+
+  /**
+   * Fetch home rows. Once data is loaded this is a silent background refresh: the current
+   * rows stay on screen and only the refresh icon spins. Stale responses are dropped.
+   */
   const loadHome = async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
-    setError(null);
     try {
       const home = await window.watchTogether.library.getHome();
+      if (seq !== loadSeqRef.current) return;
       setData(home);
+      setError(null);
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       setError(err instanceof Error ? err.message : 'Failed to load library');
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
   };
 
@@ -120,6 +134,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
       setLoadingSeerrDetail(false);
     }
   };
+
+  const heroItems = useMemo(() => pickHeroItems(data), [data]);
+  const resumeIds = useMemo(
+    () => new Set((data?.continueWatching ?? []).map((i) => i.id)),
+    [data],
+  );
 
   const downloadMap = useMemo(() => {
     const map = new Map<string, DownloadEntry>();
@@ -308,6 +328,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
         </div>
       ) : data ? (
         <>
+          {heroItems.length > 0 && (
+            <HeroSection
+              items={heroItems}
+              active={active}
+              resumeIds={resumeIds}
+              onOpen={onSelectItem}
+            />
+          )}
+
           {/* Continue Watching */}
           {data.continueWatching.length > 0 && (
             <section>
