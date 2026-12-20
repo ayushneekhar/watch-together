@@ -100,9 +100,8 @@ export function useRoomChat(opts: {
         case 'chat': {
           const { message } = event;
           const senderName = formatDisplayName(message.userName) || message.userName;
-          const self =
-            (usernameRef.current || '').trim().toLowerCase() ===
-            message.userName.trim().toLowerCase();
+          // The server never echoes a message to the app that sent it, so anything received is
+          // from another app (even when two people share one Jellyfin account).
           setEntries((list) =>
             appendEntry(list, {
               kind: 'message',
@@ -110,18 +109,16 @@ export function useRoomChat(opts: {
               userName: senderName,
               text: message.text,
               sentAt: message.sentAt,
-              fromSelf: self,
+              fromSelf: false,
               status: 'sent',
             }),
           );
           if (!openRef.current) setUnread((n) => n + 1);
-          if (!self) {
-            void window.watchTogether.voice.pushHudChat({
-              senderName,
-              text: message.text,
-              fromSelf: false,
-            });
-          }
+          void window.watchTogether.voice.pushHudChat({
+            senderName,
+            text: message.text,
+            fromSelf: false,
+          });
           return;
         }
         case 'chat-ack':
