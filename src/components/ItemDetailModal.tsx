@@ -3,7 +3,6 @@ import {
   Check,
   Download,
   Film,
-  Link2,
   Loader2,
   Play,
   Users,
@@ -33,11 +32,11 @@ interface ItemDetailModalProps {
   onWatchTogether: (itemId: string) => Promise<void>;
 }
 
-const QUALITY_OPTIONS: Array<{ value: QualityProfile; label: string; hint: string }> = [
-  { value: '1080p', label: '1080p Smaller', hint: '~2 Mbps HEVC · crisp & compact' },
-  { value: '720p', label: '720p Compact', hint: '~1 Mbps HEVC · fast on hostel Wi-Fi' },
-  { value: '540p', label: '540p Data Saver', hint: '~0.7 Mbps HEVC · smallest file' },
-  { value: 'original', label: 'Original', hint: 'Full Jellyfin source file' },
+const QUALITY_OPTIONS: Array<{ value: QualityProfile; label: string }> = [
+  { value: '1080p', label: '1080p Smaller' },
+  { value: '720p', label: '720p Compact' },
+  { value: '540p', label: '540p Data Saver' },
+  { value: 'original', label: 'Original' },
 ];
 
 export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
@@ -121,6 +120,7 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
     downloads.find((d) => d.itemId === id && d.status !== 'cancelled');
 
   const currentDownload = getDownloadForItem(detail.id);
+  const isLocal = currentDownload?.status === 'completed';
   const isPlayable = detail.type !== 'Series' && detail.type !== 'Season';
   const resumeTicks = detail.played
     ? 0
@@ -150,6 +150,25 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
       setBusyAction(null);
     }
   };
+
+  const qualitySelect = (
+    <select
+      aria-label="Download quality"
+      value={quality}
+      onChange={(e) => setQuality(e.target.value as QualityProfile)}
+      className="rounded-lg border border-[#2E2E2E] bg-black px-2.5 py-1.5 text-xs text-[#F5F5F5] outline-none hover:border-[#3A3A3A] focus:border-[#3DDC97]"
+    >
+      {QUALITY_OPTIONS.filter((opt) => options.includes(opt.value)).map((opt) => {
+        const est = estimateQualitySizeBytes(opt.value, detail.runtimeTicks, detail.fileSizeBytes);
+        return (
+          <option key={opt.value} value={opt.value}>
+            {opt.label}
+            {est ? ` · ${opt.value === 'original' ? '' : '~'}${formatBytes(est)}` : ''}
+          </option>
+        );
+      })}
+    </select>
+  );
 
   return (
     <div
@@ -241,47 +260,6 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                 </div>
               )}
 
-              {/* Quality selector */}
-              <div className="rounded-lg border border-[#242424] bg-black p-3">
-                <div className="mb-2 text-[11px] font-medium uppercase tracking-wider text-[#888888]">
-                  Download Quality
-                </div>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  {QUALITY_OPTIONS.filter((opt) => options.includes(opt.value)).map((opt) => {
-                    const selected = quality === opt.value;
-                    const estBytes = estimateQualitySizeBytes(
-                      opt.value,
-                      detail.runtimeTicks,
-                      detail.fileSizeBytes,
-                    );
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        aria-pressed={selected}
-                        onClick={() => setQuality(opt.value)}
-                        className={`rounded-lg border px-3 py-2 text-left transition-colors ${
-                          selected
-                            ? 'border-[#3DDC97] bg-[#0D261B] text-[#F5F5F5]'
-                            : 'border-[#242424] bg-[#141414] text-[#9A9A9A] hover:border-[#3A3A3A]'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-medium">{opt.label}</span>
-                          {estBytes ? (
-                            <span className="text-[11px] font-medium tabular-nums text-[#3DDC97]">
-                              {opt.value === 'original' ? '' : '~'}
-                              {formatBytes(estBytes)}
-                            </span>
-                          ) : null}
-                        </div>
-                        <div className="mt-0.5 text-[10px] text-[#888888]">{opt.hint}</div>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
               {/* Resume progress bar when mid-video */}
               {isPlayable && progressPct > 0 && (
                 <div className="space-y-1.5">
@@ -322,31 +300,43 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                     {watchButtonLabel}
                   </button>
 
-                  {currentDownload?.status === 'completed' ? (
-                    <button
-                      type="button"
-                      disabled={busyAction !== null}
-                      onClick={() =>
-                        runAction('solo', async () => {
-                          await onPlaySolo(detail.id, false);
-                          onClose();
-                        })
-                      }
-                      className="flex items-center gap-2 rounded-lg border border-[#333333] bg-[#1C1C1C] px-4 py-2.5 text-sm font-medium text-[#F5F5F5] hover:border-[#3DDC97]"
-                    >
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={() =>
+                      runAction('solo', async () => {
+                        await onPlaySolo(detail.id, !isLocal);
+                        onClose();
+                      })
+                    }
+                    title={
+                      isLocal
+                        ? 'Play your downloaded copy without a room'
+                        : 'Stream from the server without a room'
+                    }
+                    className="flex items-center gap-2 rounded-lg border border-[#333333] bg-[#1C1C1C] px-4 py-2.5 text-sm font-medium text-[#F5F5F5] hover:border-[#3DDC97] disabled:opacity-50"
+                  >
+                    {busyAction === 'solo' ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
                       <Play className="h-4 w-4 fill-current" />
-                      {resumeSec > 0
-                        ? `Resume (${formatDuration(resumeSec)})`
-                        : `Play Local (${formatBytes(currentDownload.totalBytes)})`}
-                    </button>
-                  ) : currentDownload &&
-                    isActiveDownloadStatus(currentDownload.status) ? (
-                    <div className="flex items-center gap-2 rounded-lg border border-[#2A2A2A] bg-black px-3.5 py-2 text-xs text-[#CCCCCC]">
+                    )}
+                    Play Now
+                  </button>
+                </div>
+              )}
+
+              {/* Download is secondary: one quiet row, gone once a local copy exists */}
+              {isPlayable && !isLocal && (
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-[#242424] pt-4 text-xs text-[#9A9A9A]">
+                  {currentDownload && isActiveDownloadStatus(currentDownload.status) ? (
+                    <span className="flex items-center gap-2 text-[#CCCCCC]">
                       <Loader2 className="h-3.5 w-3.5 animate-spin text-[#3DDC97]" />
                       {getDownloadProgressView(currentDownload).label}
-                    </div>
+                    </span>
                   ) : (
                     <>
+                      {qualitySelect}
                       <button
                         type="button"
                         disabled={busyAction !== null}
@@ -355,25 +345,15 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                             await onStartDownload(detail.id, quality);
                           })
                         }
-                        className="flex items-center gap-2 rounded-lg border border-[#333333] bg-[#1C1C1C] px-4 py-2.5 text-sm font-medium text-[#F5F5F5] hover:border-[#3DDC97]"
+                        className="flex items-center gap-1.5 rounded-lg border border-[#2E2E2E] bg-[#141414] px-3 py-1.5 font-medium text-[#F5F5F5] hover:border-[#3DDC97] disabled:opacity-50"
                       >
                         {busyAction === 'download' ? (
-                          <Loader2 className="h-4 w-4 animate-spin" />
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
                         ) : (
-                          <Download className="h-4 w-4" />
+                          <Download className="h-3.5 w-3.5" />
                         )}
-                        {(() => {
-                          const est = estimateQualitySizeBytes(
-                            quality,
-                            detail.runtimeTicks,
-                            detail.fileSizeBytes,
-                          );
-                          return est
-                            ? `Download (${quality} · ${quality === 'original' ? '' : '~'}${formatBytes(est)})`
-                            : `Download (${quality})`;
-                        })()}
+                        Download
                       </button>
-
                       <button
                         type="button"
                         disabled={busyAction !== null}
@@ -382,15 +362,9 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                             await onLinkFile(detail.id);
                           })
                         }
-                        className="flex items-center gap-2 rounded-lg border border-[#2C2C2C] bg-black px-3.5 py-2.5 text-xs font-medium text-[#CCCCCC] hover:border-[#3DDC97] hover:text-[#F5F5F5]"
-                        title="Already downloaded this movie? Link your existing file instead of downloading again."
+                        className="underline-offset-2 hover:text-[#F5F5F5] hover:underline disabled:opacity-50"
                       >
-                        {busyAction === 'link' ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Link2 className="h-3.5 w-3.5 text-[#3DDC97]" />
-                        )}
-                        I Already Have This File
+                        Already have the file?
                       </button>
                     </>
                   )}
@@ -423,6 +397,10 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                     {s.name}
                   </button>
                 ))}
+                <div className="ml-auto flex items-center gap-2 text-xs text-[#9A9A9A]">
+                  Download quality
+                  {qualitySelect}
+                </div>
               </div>
 
               {loadingEpisodes ? (
@@ -504,54 +482,47 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                         </div>
 
                         <div className="flex shrink-0 items-center gap-2">
-                          {epDone ? (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                runAction(`solo-${ep.id}`, async () => {
-                                  await onPlaySolo(ep.id, false);
-                                  onClose();
-                                })
-                              }
-                              className="rounded-lg border border-[#2E2E2E] bg-[#141414] px-3 py-1.5 text-xs font-medium text-[#F5F5F5] hover:border-[#3DDC97]"
-                            >
-                              {epResumeSec > 0 ? `Resume (${formatDuration(epResumeSec)})` : 'Play Local'}
-                            </button>
-                          ) : epBusy ? (
+                          {epDone ? null : epBusy ? (
                             <span className="flex items-center gap-1.5 rounded-lg border border-[#242424] px-3 py-1.5 text-xs text-[#9A9A9A]">
                               <Loader2 className="h-3.5 w-3.5 animate-spin text-[#3DDC97]" />
                               {getCompactProgressLabel(epDl)}
                             </span>
                           ) : (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  runAction(`dl-${ep.id}`, async () => {
-                                    await onStartDownload(ep.id, epQuality);
-                                  })
-                                }
-                                className="flex items-center gap-1.5 rounded-lg border border-[#2E2E2E] bg-[#141414] px-3 py-1.5 text-xs font-medium text-[#F5F5F5] hover:border-[#3DDC97]"
-                              >
-                                <Download className="h-3.5 w-3.5" />
-                                Download{epQuality !== quality ? ' (Original)' : ''}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  runAction(`link-${ep.id}`, async () => {
-                                    await onLinkFile(ep.id);
-                                  })
-                                }
-                                className="flex items-center gap-1 rounded-lg border border-[#262626] bg-black px-2.5 py-1.5 text-xs text-[#CCCCCC] hover:border-[#3DDC97] hover:text-[#F5F5F5]"
-                                title="Link existing local file for this episode"
-                              >
-                                <Link2 className="h-3.5 w-3.5 text-[#3DDC97]" />
-                                Link
-                              </button>
-                            </>
+                            <button
+                              type="button"
+                              disabled={busyAction !== null}
+                              onClick={() =>
+                                runAction(`dl-${ep.id}`, async () => {
+                                  await onStartDownload(ep.id, epQuality);
+                                })
+                              }
+                              aria-label={`Download episode (${epQuality})`}
+                              title={`Download (${epQuality})`}
+                              className="rounded-lg p-2 text-[#9A9A9A] hover:bg-[#1C1C1C] hover:text-[#F5F5F5] disabled:opacity-50"
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                            </button>
                           )}
 
+                          <button
+                            type="button"
+                            disabled={busyAction !== null}
+                            onClick={() =>
+                              runAction(`solo-${ep.id}`, async () => {
+                                await onPlaySolo(ep.id, !epDone);
+                                onClose();
+                              })
+                            }
+                            title={
+                              epDone
+                                ? 'Play your downloaded copy without a room'
+                                : 'Stream from the server without a room'
+                            }
+                            className="flex items-center gap-1.5 rounded-lg border border-[#2E2E2E] bg-[#141414] px-3 py-1.5 text-xs font-medium text-[#F5F5F5] hover:border-[#3DDC97] disabled:opacity-50"
+                          >
+                            <Play className="h-3.5 w-3.5 fill-current" />
+                            Play Now
+                          </button>
                           <button
                             type="button"
                             onClick={() =>

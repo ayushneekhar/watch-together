@@ -406,7 +406,7 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
                     }
                   >
                     <Play className="h-3.5 w-3.5 fill-current" />
-                    Play
+                    Play Now
                   </button>
                   <button
                     type="button"

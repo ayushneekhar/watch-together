@@ -87,7 +87,7 @@ describe('download quality pickers', () => {
       const prompt = renderPrompt(episode, quality);
       expect(prompt).toContain(`Download First (${quality})`);
       expect(prompt).toContain('1080p');
-      expect(renderDetail(episode, quality)).toContain(`Download (${quality})`);
+      expect(renderDetail(episode, quality)).toContain(`<option value="${quality}" selected="">`);
     },
   );
 
@@ -95,12 +95,21 @@ describe('download quality pickers', () => {
     const hd = render({ ...episode, width: 1280, height: 536 }, '1080p');
     expect(hd).not.toContain('1080p');
     expect(hd).toContain('720p');
-    expect(hd).toContain('(original)');
+    expect(hd).toMatch(/\(original\)|value="original" selected/);
 
     const sd = render({ ...episode, width: 720, height: 480 }, '720p');
     expect(sd).not.toContain('1080p');
     expect(sd).not.toContain('720p');
     expect(sd).toContain('540p');
-    expect(sd).toContain('(original)');
+    expect(sd).toMatch(/\(original\)|value="original" selected/);
+  });
+});
+
+describe('play now', () => {
+  it('is offered next to Watch Together even without a local copy', () => {
+    const html = renderDetail(episode, 'original');
+    expect(html).toContain('Play Now');
+    expect(html).toContain('Stream from the server without a room');
+    expect(html).toContain('Already have the file?');
   });
 });
