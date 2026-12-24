@@ -1,6 +1,6 @@
 {
   "name": "watch-together",
-  "version": "0.3.11",
+  "version": "0.3.12",
   "description": "Download locally and watch Jellyfin movies & shows in sync together",
   "author": "Ayush Neekhar",
   "license": "MIT",
