@@ -73,6 +73,8 @@ export function useRoomChat(opts: {
   const usernameRef = useRef(currentUsername);
   usernameRef.current = currentUsername;
   const ackTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  /** Own messages awaiting their ack, shown on the mpv HUD once delivered. */
+  const pendingTexts = useRef(new Map<string, string>());
 
   const available = authenticated && !offline && syncPlay.inGroup && Boolean(syncPlay.groupId);
 
@@ -80,6 +82,17 @@ export function useRoomChat(opts: {
     const timer = ackTimers.current.get(clientMsgId);
     if (timer) clearTimeout(timer);
     ackTimers.current.delete(clientMsgId);
+    const text = pendingTexts.current.get(clientMsgId);
+    pendingTexts.current.delete(clientMsgId);
+    if (status === 'sent' && text !== undefined) {
+      void window.watchTogether.voice.pushHudChat({
+        senderName: formatDisplayName(usernameRef.current) || 'You',
+        text,
+        fromSelf: true,
+      });
+    } else if (text !== undefined) {
+      void window.watchTogether.voice.pushHudToast({ text: 'Message not sent', tone: 'warn' });
+    }
     setEntries((list) =>
       list.map((e) =>
         e.kind === 'message' && e.clientMsgId === clientMsgId && e.status === 'sending'
@@ -92,6 +105,7 @@ export function useRoomChat(opts: {
   useEffect(() => {
     const client = clientRef.current!;
     const timers = ackTimers.current;
+    const texts = pendingTexts.current;
     const unsubscribe = client.subscribe((event) => {
       switch (event.type) {
         case 'status':
@@ -154,6 +168,7 @@ export function useRoomChat(opts: {
       client.disconnect();
       for (const t of timers.values()) clearTimeout(t);
       timers.clear();
+      texts.clear();
     };
   }, [markMessage]);
 
@@ -213,6 +228,7 @@ export function useRoomChat(opts: {
           status: 'sending',
         }),
       );
+      pendingTexts.current.set(sent.clientMsgId, sent.text);
       ackTimers.current.set(
         sent.clientMsgId,
         setTimeout(() => markMessage(sent.clientMsgId, 'failed'), ACK_TIMEOUT_MS),
@@ -221,6 +237,19 @@ export function useRoomChat(opts: {
     },
     [markMessage],
   );
+
+  // Messages typed inside mpv (Alt+C)
+  useEffect(() => {
+    return window.watchTogether.voice.onHudAction((action) => {
+      if (action.type !== 'chat-send' || sendMessage(action.text)) return;
+      void window.watchTogether.voice.pushHudToast({
+        text: available
+          ? 'Not sent: room chat is reconnecting'
+          : 'Not sent: join a room to chat',
+        tone: 'warn',
+      });
+    });
+  }, [available, sendMessage]);
 
   const sendReaction = useCallback((id: VoiceReactionId): boolean => {
     const preset = getVoiceReactionById(id);

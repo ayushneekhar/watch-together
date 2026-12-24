@@ -82,10 +82,11 @@ export type MpvHudAction =
   | { type: 'ptt-up' }
   | { type: 'voice-vol-delta'; deltaPct: number }
   | { type: 'reaction'; slot: 1 | 2 | 3 | 4 | 5 }
-  | { type: 'sub-cycle'; direction: 'next' | 'prev' };
+  | { type: 'sub-cycle'; direction: 'next' | 'prev' }
+  | { type: 'chat-send'; text: string };
 
 export interface MpvHudShortcutSpec {
-  id: 'mic-toggle' | 'ptt' | 'voice-vol' | 'reactions';
+  id: 'mic-toggle' | 'ptt' | 'voice-vol' | 'reactions' | 'chat';
   keysWin: string;
   keysMac: string;
   shortLabel: string;
@@ -126,6 +127,13 @@ export const MPV_HUD_SHORTCUTS: ReadonlyArray<MpvHudShortcutSpec> = [
     keysMac: '⌥1–5',
     shortLabel: 'React',
     description: 'Send floating emoji reactions',
+  },
+  {
+    id: 'chat',
+    keysWin: 'Alt+C',
+    keysMac: '⌥C',
+    shortLabel: 'Chat',
+    description: 'Type a chat message over the video',
   },
 ];
 
@@ -196,6 +204,11 @@ export function parseMpvHudClientMessage(args: unknown): MpvHudAction | null {
       const dir = args[2];
       if (dir !== 'next' && dir !== 'prev') return null;
       return { type: 'sub-cycle', direction: dir };
+    }
+    case 'chat-send': {
+      const text = args[2];
+      if (typeof text !== 'string' || !text.trim()) return null;
+      return { type: 'chat-send', text };
     }
     default:
       return null;

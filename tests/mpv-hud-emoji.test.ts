@@ -245,6 +245,58 @@ describe('watch-together-hud.lua (executed in a Lua VM with a mocked mpv API)', 
     expect(h.overlayData()).toBe('');
   });
 
+  it('types a chat reply inside mpv without triggering playback keys', () => {
+    const h = loadHudScript();
+    const before = h.bindings();
+    h.press('Alt+c');
+    expect(h.overlayData()).toContain('Enter to send');
+    expect(h.bindings()).toEqual(expect.arrayContaining(['any_unicode', 'LEFT', 'RIGHT']));
+
+    // `j` is normally a forced subtitle hotkey on streams and must be typable here
+    h.press(...'jj hé😂x', 'BS');
+    expect(h.overlayData()).toContain('jj hé☺');
+    expect(h.overlayData()).not.toMatch(TOFU_RISK_RE);
+    h.press('ENTER');
+    expect(h.commands()).toEqual(['script-message wt-hud-action chat-send jj hé😂']);
+    expect(h.overlayData()).toBe('');
+    expect(h.bindings().sort()).toEqual(before.sort());
+
+    // Esc cancels and blank messages are not sent
+    h.press('Alt+c', 'a', 'ESC', 'Alt+c', ' ', 'ENTER');
+    expect(h.commands()).toHaveLength(1);
+    h.press('j');
+    expect(h.commands()[1]).toBe('script-message wt-hud-action sub-cycle next');
+
+    // Long drafts keep the end visible
+    h.press('Alt+c', ...'a'.repeat(200), 'z');
+    expect(h.overlayData()).toMatch(/a+z\{/);
+    expect(h.overlayData()).not.toContain('a'.repeat(150));
+  });
+
+  it('keeps received messages up while a reply is being typed', () => {
+    const h = loadHudScript();
+    sendCmd(h, buildMpvHudChatCommand({ senderName: 'Amrita', text: 'hey', fromSelf: false }));
+    h.setTime(104);
+    h.press('Alt+c');
+    for (const t of [105, 106, 107]) {
+      h.setTime(t);
+      h.press('a');
+      expect(h.overlayData()).toContain('hey');
+    }
+    h.press('ESC');
+    h.setTime(110);
+    h.send('wt-hud-state', buildMpvHudStateCommand(createInactiveMpvHudVoiceState())[2]);
+    expect(h.overlayData()).toBe('');
+  });
+
+  it('hints how to reply under received messages only', () => {
+    const h = loadHudScript();
+    sendCmd(h, buildMpvHudChatCommand({ senderName: 'Ayush', text: 'hi', fromSelf: true }));
+    expect(h.overlayData()).not.toContain('to reply');
+    sendCmd(h, buildMpvHudChatCommand({ senderName: 'Amrita', text: 'hey', fromSelf: false }));
+    expect(h.overlayData()).toContain('Alt+C to reply');
+  });
+
   it('optionally dumps a libass-ready .ass preview (WT_HUD_ASS_DUMP=/path.ass)', () => {
     const target = process.env.WT_HUD_ASS_DUMP;
     const h = loadHudScript();

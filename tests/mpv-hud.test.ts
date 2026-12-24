@@ -67,6 +67,15 @@ describe('mpv HUD IPC protocol & client-message parsing', () => {
     }
   });
 
+  it('parses messages typed in mpv and rejects blank ones', () => {
+    expect(parseMpvHudClientMessage([MPV_HUD_ACTION_MESSAGE, 'chat-send', 'hey 😂'])).toEqual({
+      type: 'chat-send',
+      text: 'hey 😂',
+    });
+    expect(parseMpvHudClientMessage([MPV_HUD_ACTION_MESSAGE, 'chat-send', '  '])).toBeNull();
+    expect(parseMpvHudClientMessage([MPV_HUD_ACTION_MESSAGE, 'chat-send'])).toBeNull();
+  });
+
   it('rejects malformed, out-of-range, or unrelated client messages', () => {
     expect(parseMpvHudClientMessage(null)).toBeNull();
     expect(parseMpvHudClientMessage('not-an-array')).toBeNull();

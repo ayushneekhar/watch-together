@@ -115,11 +115,31 @@ end
 function mp.register_script_message(name, fn) __wt.messages[name] = fn end
 function mp.add_periodic_timer(_, fn) return { kill = function() end, fn = fn } end
 function mp.add_timeout(_, fn) return { kill = function() end, fn = fn } end
-function mp.add_forced_key_binding(key, name, fn, opts) __wt.bindings[#__wt.bindings + 1] = { key = key, name = name } end
+function mp.add_forced_key_binding(key, name, fn, opts) __wt.bindings[#__wt.bindings + 1] = { key = key, name = name, fn = fn } end
+function mp.remove_key_binding(name)
+  for i = #__wt.bindings, 1, -1 do
+    if __wt.bindings[i].name == name then table.remove(__wt.bindings, i) end
+  end
+end
+function mp.get_property(name) return nil end
 function mp.commandv(...) __wt.commands[#__wt.commands + 1] = table.concat({ ... }, " ") end
 function mp.observe_property() end
 function mp.register_event() end
-function mp.get_opt(name) return nil end
+function mp.get_opt(name) return name == "wt-stream" and "1" or nil end
+
+-- Like mpv: an exact binding wins, else printable keys fall through to any_unicode
+function __wt_press(key)
+  for _, want in ipairs({ key, "any_unicode" }) do
+    for i = #__wt.bindings, 1, -1 do
+      local b = __wt.bindings[i]
+      if b.key == want then
+        b.fn({ event = "down", key_name = key, key_text = key })
+        if want == "any_unicode" then b.fn({ event = "up", key_name = key, key_text = key }) end
+        return
+      end
+    end
+  end
+end
 
 package.preload["mp"] = function() return mp end
 package.preload["mp.utils"] = function() return { parse_json = decode_json } end
@@ -138,6 +158,8 @@ export interface LuaHudHarness {
   overlayResX: () => number;
   registeredMessages: () => string[];
   bindings: () => string[];
+  press: (...keys: string[]) => void;
+  commands: () => string[];
 }
 
 function check(L: unknown, status: number, what: string): void {
@@ -180,6 +202,12 @@ export function loadHudScript(source = fs.readFileSync(HUD_SCRIPT_PATH, 'utf-8')
     },
     overlayResX() {
       return Number(evalString(L, '__wt.overlay.res_x'));
+    },
+    press(...keys) {
+      for (const key of keys) runLua(L, `__wt_press(${JSON.stringify(key)})`, 'press');
+    },
+    commands() {
+      return evalString(L, 'table.concat(__wt.commands, "\\n")').split('\n').filter(Boolean);
     },
     registeredMessages() {
       const list = evalString(

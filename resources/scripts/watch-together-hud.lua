@@ -19,6 +19,9 @@ local MAX_CHATS = 3
 local STACK_GAP = 6
 local REACTION_DRIFT_PX = 12
 local CHAT_MAX_TEXT_W = 460
+local CHAT_INPUT_W = 340
+local CHAT_INPUT_MAX_CHARS = 500
+local CHAT_KEY_LABEL = mp.get_property("platform") == "darwin" and "Option+C" or "Alt+C"
 -- Icons are drawn in a 64-unit box with {\p2} (half scale) => 32 virtual px at 100% scale.
 local ICON_BOX = 32
 local INLINE_ICON_SCALE = 1.08
@@ -118,6 +121,7 @@ local voice_state = {
 local active_toast = nil
 local reactions = {}
 local chats = {}
+local chat_input = nil -- text being typed in the in-player chat box, nil when closed
 local anim_timer = nil
 
 local function clamp(val, min_v, max_v)
@@ -375,6 +379,49 @@ local function expire_list(list, now)
     return kept
 end
 
+-- Last part of `text` that fits `max_w`, so the caret end stays visible while typing.
+local function tail_to_width(text, fs, max_w)
+    local start = #text + 1
+    local width = 0
+    while start > 1 do
+        local i = start - 1
+        while i > 1 and string.byte(text, i) >= 128 and string.byte(text, i) < 192 do
+            i = i - 1
+        end
+        width = width + estimate_text_width(string.sub(text, i, start - 1), fs)
+        if width > max_w then break end
+        start = i
+    end
+    return string.sub(text, start)
+end
+
+-- Chat box, right-aligned under the chat cards. Returns its height.
+local function push_chat_input(lines, right_x, y)
+    local h = 30
+    local fs = 14
+    local pad_x = 13
+    local x = right_x - CHAT_INPUT_W
+    lines[#lines + 1] = build_rounded_rect_line(
+        x, y, CHAT_INPUT_W, h, 15, COL_BG, 0.92, COL_MINT, 0.90
+    )
+    local body
+    if chat_input == "" then
+        body = string.format(
+            "{\\1c%s}|{\\1c%s} Message your room  ·  Enter to send, Esc to cancel", COL_MINT, COL_GRAY
+        )
+    else
+        -- libass has no color emoji: preview them as a plain smiley (the real emoji is sent)
+        local shown = chat_input:gsub("[\240-\244][\128-\191][\128-\191][\128-\191]", "☺")
+        shown = tail_to_width(shown, fs, CHAT_INPUT_W - pad_x * 2 - 10)
+        body = string.format("{\\1c%s}%s{\\1c%s}|", COL_WHITE, ass_escape(shown), COL_MINT)
+    end
+    lines[#lines + 1] = string.format(
+        "{\\an4\\q2\\pos(%d,%d)\\fs%d\\bord0\\shad0}%s",
+        round_int(x + pad_x), round_int(y + h / 2), fs, body
+    )
+    return h
+end
+
 render_hud = function()
     local now = mp.get_time()
 
@@ -382,6 +429,12 @@ render_hud = function()
         active_toast = nil
     end
     reactions = expire_list(reactions, now)
+    if chat_input ~= nil then
+        -- Keep the conversation up while replying so the box doesn't move under the typist
+        for _, item in ipairs(chats) do
+            item.expiresAt = math.max(item.expiresAt, now + 1.5)
+        end
+    end
     chats = expire_list(chats, now)
 
     local needs_anim = (active_toast ~= nil) or (#reactions > 0) or (#chats > 0)
@@ -391,7 +444,7 @@ render_hud = function()
         stop_anim_timer()
     end
 
-    if (not voice_state.active) and (not needs_anim) then
+    if (not voice_state.active) and (not needs_anim) and chat_input == nil then
         overlay.data = ""
         overlay:update()
         return
@@ -568,6 +621,23 @@ render_hud = function()
             body_ass
         )
         cursor_y = cursor_y + pill_h + STACK_GAP
+    end
+
+    -- Tell the viewer they can answer without leaving the player
+    local last_received = nil
+    for _, item in ipairs(chats) do
+        if not item.fromSelf then last_received = item end
+    end
+    if last_received and chat_input == nil then
+        lines[#lines + 1] = string.format(
+            "{\\an9\\pos(%d,%d)\\fs14\\bord1\\3c%s\\shad0\\1c%s\\alpha%s}%s to reply",
+            right_x - 13, cursor_y - 2, COL_BG, COL_GRAY,
+            alpha_hex(0.9 * fade_opacity(last_received, now, 0.18, 0.50)), CHAT_KEY_LABEL
+        )
+        cursor_y = cursor_y + 17
+    end
+    if chat_input ~= nil then
+        cursor_y = cursor_y + push_chat_input(lines, right_x, cursor_y) + STACK_GAP
     end
 
     -- 4. Floating reaction bursts: crisp vector icon pinned at the right edge, meta to its left
@@ -777,7 +847,8 @@ end
 -- When streaming over HTTP (wt-stream=1), route j/J subtitle cycling through Watch Together
 -- so embedded text subtitles are extracted externally instead of triggering mpv's demuxer
 -- refresh seek (which flushes the entire forward video cache).
-if mp.get_opt("wt-stream") == "1" then
+local function bind_sub_cycle_keys()
+    if mp.get_opt("wt-stream") ~= "1" then return end
     mp.add_forced_key_binding("j", "wt-sub-cycle-next", function()
         emit_action("sub-cycle", "next")
     end)
@@ -785,9 +856,65 @@ if mp.get_opt("wt-stream") == "1" then
         emit_action("sub-cycle", "prev")
     end)
 end
+bind_sub_cycle_keys()
+
+-- Alt+C: type a chat message without leaving the player. While the box is open every printable
+-- key goes into it, and navigation keys are swallowed so they can't seek the room.
+local CHAT_SWALLOWED_KEYS = {
+    "LEFT", "RIGHT", "UP", "DOWN", "HOME", "END", "PGUP", "PGDWN", "DEL", "TAB",
+}
+
+local function close_chat_input()
+    if chat_input == nil then return end
+    chat_input = nil
+    for _, name in ipairs({ "text", "enter", "kp-enter", "esc", "bs" }) do
+        mp.remove_key_binding("wt-chat-" .. name)
+    end
+    for _, key in ipairs(CHAT_SWALLOWED_KEYS) do
+        mp.remove_key_binding("wt-chat-" .. key)
+    end
+    bind_sub_cycle_keys()
+    render_hud()
+end
+
+local function submit_chat_input()
+    local text = chat_input or ""
+    close_chat_input()
+    if text:find("%S") then emit_action("chat-send", text) end
+end
+
+local function open_chat_input()
+    chat_input = ""
+    -- An exact `j` binding would win over any_unicode and make the letter untypable
+    mp.remove_key_binding("wt-sub-cycle-next")
+    mp.remove_key_binding("wt-sub-cycle-prev")
+    mp.add_forced_key_binding("any_unicode", "wt-chat-text", function(evt)
+        if chat_input == nil or not evt or evt.event == "up" or not evt.key_text then return end
+        local _, count = chat_input:gsub("[^\128-\191]", "")
+        if count >= CHAT_INPUT_MAX_CHARS then return end
+        chat_input = chat_input .. evt.key_text
+        render_hud()
+    end, { complex = true, repeatable = true })
+    mp.add_forced_key_binding("BS", "wt-chat-bs", function()
+        if chat_input == nil then return end
+        chat_input = chat_input:gsub("[^\128-\191][\128-\191]*$", "")
+        render_hud()
+    end, { repeatable = true })
+    mp.add_forced_key_binding("ENTER", "wt-chat-enter", submit_chat_input)
+    mp.add_forced_key_binding("KP_ENTER", "wt-chat-kp-enter", submit_chat_input)
+    mp.add_forced_key_binding("ESC", "wt-chat-esc", close_chat_input)
+    for _, key in ipairs(CHAT_SWALLOWED_KEYS) do
+        mp.add_forced_key_binding(key, "wt-chat-" .. key, function() end, { repeatable = true })
+    end
+    render_hud()
+end
+
+mp.add_forced_key_binding("Alt+c", "wt-chat-toggle", function()
+    if chat_input == nil then open_chat_input() else close_chat_input() end
+end)
 
 mp.observe_property("osd-dimensions", "native", function()
-    if voice_state.active or active_toast or #reactions > 0 or #chats > 0 then
+    if voice_state.active or active_toast or #reactions > 0 or #chats > 0 or chat_input ~= nil then
         render_hud()
     end
 end)
