@@ -101,7 +101,7 @@ export const LinkFolderModal: React.FC<LinkFolderModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-6"
+      role="dialog" aria-modal="true" aria-label="Link folder" className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-6"
       onClick={onClose}
     >
       <div

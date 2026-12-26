@@ -101,12 +101,16 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
     if (item.type !== 'Series' || !selectedSeasonId) return;
     let active = true;
     setLoadingEpisodes(true);
+    setEpisodes([]);
+    setError(null);
     void window.watchTogether.library
       .getEpisodes(item.id, selectedSeasonId)
       .then((eps) => {
         if (active) setEpisodes(eps);
       })
-      .catch(() => {})
+      .catch(() => {
+        if (active) setError('Could not load episodes. Select the season again to retry.');
+      })
       .finally(() => {
         if (active) setLoadingEpisodes(false);
       });
@@ -145,7 +149,8 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
     try {
       await fn();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const message = err instanceof Error ? err.message : String(err);
+      setError(message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, ''));
     } finally {
       setBusyAction(null);
     }
@@ -172,7 +177,7 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-6"
+      role="dialog" aria-modal="true" aria-label="Media details" className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-6"
       onClick={onClose}
     >
       <div
@@ -372,7 +377,7 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
               )}
 
               {error && (
-                <div className="rounded-lg border border-[#4D1F1F] bg-[#1F0D0D] px-3 py-2 text-xs text-[#F28B82]">
+                <div role="alert" className="break-words rounded-lg border border-[#4D1F1F] bg-[#1F0D0D] px-3 py-2 text-xs text-[#F28B82]">
                   {error}
                 </div>
               )}
@@ -520,11 +525,12 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                             }
                             className="flex items-center gap-1.5 rounded-lg border border-[#2E2E2E] bg-[#141414] px-3 py-1.5 text-xs font-medium text-[#F5F5F5] hover:border-[#3DDC97] disabled:opacity-50"
                           >
-                            <Play className="h-3.5 w-3.5 fill-current" />
+                            {busyAction === `solo-${ep.id}` ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5 fill-current" />}
                             Play Now
                           </button>
                           <button
                             type="button"
+                            disabled={busyAction !== null}
                             onClick={() =>
                               runAction(`sync-${ep.id}`, async () => {
                                 await onWatchTogether(ep.id);
@@ -533,7 +539,7 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                             }
                             className="flex items-center gap-1.5 rounded-lg bg-[#3DDC97] px-3 py-1.5 text-xs font-semibold text-black hover:bg-[#2EC584]"
                           >
-                            <Users className="h-3.5 w-3.5" />
+                            {busyAction === `sync-${ep.id}` ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Users className="h-3.5 w-3.5" />}
                             Watch Together
                           </button>
                         </div>

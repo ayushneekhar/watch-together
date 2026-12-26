@@ -328,12 +328,13 @@ export class MpvController extends EventEmitter {
   private mpvPath: string | null;
   private remoteSuppressUntilMs = 0;
   private expectedRemotePause: boolean | null = null;
+  private pauseEchoUntilMs = 0;
+  private seekTimer: NodeJS.Timeout | null = null;
   private expectedRemoteSeekSec: number | null = null;
   private pendingLocalSeekUntilMs = 0;
   private fileLoaded = false;
   private ended = false;
   private decoding = false;
-  private readyResolvers: Array<() => void> = [];
   private lastStateEmitMs = 0;
   private telemetry: TelemetryLogger | null = null;
   private openStartMs = 0;
@@ -459,7 +460,6 @@ export class MpvController extends EventEmitter {
     this.ended = false;
     this.decoding = true;
     this.lineBuffer = '';
-    this.readyResolvers = [];
     this.openStartMs = performance.now();
     this.cacheBufferingState = null;
     this.demuxerCacheDuration = null;
@@ -473,6 +473,7 @@ export class MpvController extends EventEmitter {
     this.lastStderrLogMs = 0;
     this.eofLogged = false;
     this.remoteSuppressUntilMs = Date.now() + 2000;
+    this.pauseEchoUntilMs = this.remoteSuppressUntilMs;
     this.expectedRemotePause = Boolean(opts.startPaused);
     this.expectedRemoteSeekSec = opts.startSec ?? 0;
     this.pendingLocalSeekUntilMs = 0;
@@ -597,6 +598,7 @@ export class MpvController extends EventEmitter {
         stage: 'ipc_init',
         error: err instanceof Error ? err.message : String(err),
       });
+      if (this.proc === proc) await this.stop();
       throw err;
     }
   }
@@ -604,19 +606,25 @@ export class MpvController extends EventEmitter {
   async waitUntilReady(timeoutMs = 15_000): Promise<void> {
     if (this.fileLoaded) return;
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        reject(new Error('Timed out waiting for mpv to load media'));
-      }, timeoutMs);
-      const onExit = () => {
+      const cleanup = () => {
         clearTimeout(timer);
+        this.off('ready', onReady);
+        this.off('exit', onExit);
+      };
+      const onReady = () => {
+        cleanup();
+        resolve();
+      };
+      const onExit = () => {
+        cleanup();
         reject(new Error('mpv exited before media loaded'));
       };
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Error('Timed out waiting for mpv to load media'));
+      }, timeoutMs);
       this.once('exit', onExit);
-      this.readyResolvers.push(() => {
-        clearTimeout(timer);
-        this.off('exit', onExit);
-        resolve();
-      });
+      this.once('ready', onReady);
     });
   }
 
@@ -631,7 +639,7 @@ export class MpvController extends EventEmitter {
   async setPause(paused: boolean, fromRemote = false): Promise<void> {
     if (!this.socket) return;
     if (fromRemote) {
-      this.remoteSuppressUntilMs = Math.max(this.remoteSuppressUntilMs, Date.now() + 1200);
+      this.pauseEchoUntilMs = Date.now() + 1200;
       this.expectedRemotePause = paused;
     }
     await this.sendCommand(['set_property', 'pause', paused]);
@@ -847,9 +855,11 @@ export class MpvController extends EventEmitter {
         this.socket = sock;
         this.lineBuffer = '';
         sock.setEncoding('utf-8');
-        sock.on('data', (chunk: string) => this.handleIpcData(chunk));
+        sock.on('data', (chunk: string) => {
+          if (this.socket === sock) this.handleIpcData(chunk);
+        });
         sock.on('close', () => {
-          this.socket = null;
+          if (this.socket === sock) this.cleanupIpc();
         });
         sock.on('error', () => {
           // handled by close/exit
@@ -970,19 +980,17 @@ export class MpvController extends EventEmitter {
           );
           this.emit('local-seek-start');
         }
-        // Wait briefly for time-pos update then determine if user-initiated
-        setTimeout(() => {
+        // A burst of key repeats should produce one room seek at the final time-pos.
+        if (this.seekTimer) clearTimeout(this.seekTimer);
+        this.seekTimer = setTimeout(() => {
+          this.seekTimer = null;
           if (!this.isRunning()) return;
-          const now = Date.now();
-          const nearExpected =
-            this.expectedRemoteSeekSec !== null &&
+          const nearExpected = this.expectedRemoteSeekSec !== null &&
             Math.abs(this.state.positionSec - this.expectedRemoteSeekSec) < 1.2;
-          if (now < this.remoteSuppressUntilMs || nearExpected) {
-            this.expectedRemoteSeekSec = null;
-            this.pendingLocalSeekUntilMs = 0;
-            return;
-          }
           this.pendingLocalSeekUntilMs = 0;
+          this.expectedRemoteSeekSec = null;
+          this.remoteSuppressUntilMs = 0;
+          if (likelyRemote && (nearExpected || !this.fileLoaded)) return;
           this.telemetry?.log('mpv', 'mpv.seek', {
             targetSec: Math.round(this.state.positionSec * 10) / 10,
             fromRemote: false,
@@ -1012,8 +1020,6 @@ export class MpvController extends EventEmitter {
       durationSec: Math.round(this.state.durationSec * 10) / 10,
       loadMs: this.openStartMs > 0 ? Math.round(performance.now() - this.openStartMs) : undefined,
     });
-    const resolvers = this.readyResolvers.splice(0);
-    for (const r of resolvers) r();
     this.emit('ready');
     this.emitState(true);
   }
@@ -1046,7 +1052,7 @@ export class MpvController extends EventEmitter {
 
       if (prev !== data) {
         const now = Date.now();
-        if (now < this.remoteSuppressUntilMs || this.expectedRemotePause === data) {
+        if (now < this.pauseEchoUntilMs && this.expectedRemotePause === data) {
           this.expectedRemotePause = null;
         } else if (this.fileLoaded) {
           this.telemetry?.log('mpv', 'mpv.pause', {
@@ -1062,6 +1068,7 @@ export class MpvController extends EventEmitter {
       this.state.speed = data;
       this.emitState(false);
     } else if (name === 'paused-for-cache' && typeof data === 'boolean') {
+      if (this.state.buffering === data) return;
       this.state.buffering = data;
       this.telemetry?.log('mpv', 'mpv.paused_for_cache', {
         buffering: data,
@@ -1190,6 +1197,9 @@ export class MpvController extends EventEmitter {
   }
 
   private cleanupIpc(): void {
+    if (this.seekTimer) clearTimeout(this.seekTimer);
+    this.seekTimer = null;
+    this.pendingLocalSeekUntilMs = 0;
     for (const pending of this.pendingRequests.values()) {
       pending.reject(new Error('mpv closed'));
     }

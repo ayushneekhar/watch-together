@@ -2,6 +2,10 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import type { ReadableStream } from 'node:stream/web';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   SpeedTracker,
   buildDownloadFilePath,
@@ -1020,6 +1024,7 @@ export class DownloadManager extends EventEmitter {
   private async ensureTranscodeReady(
     entry: DownloadEntry,
     signal: AbortSignal,
+    allowRecreate = true,
   ): Promise<TranscodeJobSnapshot | null> {
     const transcoderUrl = this.storage.getSettings().transcoderUrl;
     if (!transcoderUrl) {
@@ -1063,10 +1068,11 @@ export class DownloadManager extends EventEmitter {
         headers: { Authorization: this.jellyfin.buildAuthHeader(true) },
         signal,
       });
-      if (statusRes.status === 404) {
+      if (!statusRes.ok) void statusRes.body?.cancel().catch(() => {});
+      if (statusRes.status === 404 && allowRecreate) {
         // Job was evicted or server restarted; re-create once
         entry.transcodeJobId = undefined;
-        return this.ensureTranscodeReady(entry, signal);
+        return this.ensureTranscodeReady(entry, signal, false);
       }
       if (!statusRes.ok) {
         throw new Error(`Transcode status check failed (HTTP ${statusRes.status})`);
@@ -1085,17 +1091,7 @@ export class DownloadManager extends EventEmitter {
         throw new Error(job.error || `Server transcode ${job.status}`);
       }
 
-      await new Promise<void>((resolve, reject) => {
-        const t = setTimeout(resolve, 1200);
-        signal.addEventListener(
-          'abort',
-          () => {
-            clearTimeout(t);
-            reject(new Error('Aborted'));
-          },
-          { once: true },
-        );
-      });
+      await delay(1200, undefined, { signal });
     }
     return null;
   }
@@ -1135,6 +1131,7 @@ export class DownloadManager extends EventEmitter {
     });
 
     if (strategy.mode === 'error') {
+      void res.body?.cancel().catch(() => {});
       const message = strategy.error || `Download failed (HTTP ${res.status})`;
       throw opts.drive ? new DriveDownloadError(`HTTP ${res.status}: ${message}`) : new Error(message);
     }
@@ -1153,6 +1150,7 @@ export class DownloadManager extends EventEmitter {
     }
 
     if (strategy.mode === 'already-complete') {
+      void res.body?.cancel().catch(() => {});
       entry.downloadedBytes = strategy.totalBytes;
       entry.totalBytes = strategy.totalBytes;
       fs.renameSync(entry.partPath, entry.filePath);
@@ -1173,43 +1171,25 @@ export class DownloadManager extends EventEmitter {
       throw new Error('Empty response body from server');
     }
 
-    const writer = fs.createWriteStream(entry.partPath, { flags: writeMode });
     const tracker = new SpeedTracker(0.3);
     tracker.reset(existingBytes, Date.now());
-
-    const reader = res.body.getReader();
-    let written = existingBytes;
     let lastSampleMs = Date.now();
-
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value && value.byteLength > 0) {
-          const ok = writer.write(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
-          if (!ok) {
-            await new Promise<void>((resolve) => writer.once('drain', resolve));
-          }
-          written += value.byteLength;
-          entry.downloadedBytes = written;
-
-          const now = Date.now();
-          if (now - lastSampleMs >= 400) {
-            const metrics = tracker.sample(written, entry.totalBytes, now);
-            entry.speedBytesPerSec = metrics.speedBytesPerSec;
-            entry.etaSeconds = metrics.etaSeconds;
-            entry.updatedAt = now;
-            lastSampleMs = now;
-            this.persistAndEmit(false);
-          }
-        }
+    const source = Readable.fromWeb(res.body as ReadableStream<Uint8Array>);
+    const writer = fs.createWriteStream(entry.partPath, { flags: writeMode });
+    source.on('data', (chunk: Buffer) => {
+      entry.downloadedBytes += chunk.byteLength;
+      const now = Date.now();
+      if (now - lastSampleMs >= 400) {
+        const metrics = tracker.sample(entry.downloadedBytes, entry.totalBytes, now);
+        entry.speedBytesPerSec = metrics.speedBytesPerSec;
+        entry.etaSeconds = metrics.etaSeconds;
+        entry.updatedAt = now;
+        lastSampleMs = now;
+        this.persistAndEmit(false);
       }
-    } finally {
-      reader.releaseLock();
-      await new Promise<void>((resolve, reject) => {
-        writer.end((err?: Error | null) => (err ? reject(err) : resolve()));
-      });
-    }
+    });
+    // Propagate disk errors and aborts to both ends, including while waiting for drain.
+    await pipeline(source, writer, { signal });
 
     if (signal.aborted) return;
 

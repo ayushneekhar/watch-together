@@ -34,6 +34,7 @@ import type {
 import type { DownloadManager } from './downloader';
 import {
   parseSetSubtitleStreamIndexCommand,
+  parseStreamIndex,
   type JellyfinClient,
   type JellyfinGeneralCommand,
   type JellyfinGroupStateUpdate,
@@ -87,6 +88,13 @@ export function shouldAutoLeaveRoomOnMpvExit(input: {
 export class SyncPlayManager extends EventEmitter {
   private readonly engine = new SyncPlayEngine();
   private state: SyncPlayState;
+  private commandVersion = 0;
+  private pendingCommand: SyncPlayServerCommand['Command'] | null = null;
+  private queueVersion = 0;
+  private queueLoad: Promise<void> | null = null;
+  private bufferReport: Promise<void> | null = null;
+  private clockSync: Promise<void> | null = null;
+  private progressVersion = 0;
   private commandTimer: NodeJS.Timeout | null = null;
   private driftTimer: NodeJS.Timeout | null = null;
   private timeSyncTimer: NodeJS.Timeout | null = null;
@@ -335,7 +343,6 @@ export class SyncPlayManager extends EventEmitter {
           isPlaying: !pState.paused,
           playlistItemId: this.state.currentPlaylistItemId,
         });
-        void this.jellyfin.syncPlayBuffering(payload).catch(() => this.retryRecovery());
       } else {
         this.telemetry?.log('syncplay', 'syncplay.out_ready', {
           source: 'mpv_buffering_end',
@@ -343,8 +350,25 @@ export class SyncPlayManager extends EventEmitter {
           isPlaying: !pState.paused,
           playlistItemId: this.state.currentPlaylistItemId,
         });
-        void this.jellyfin.syncPlayReady(payload).catch(() => this.retryRecovery());
       }
+      // Keep Buffering and Ready in order even when recovery is faster than an HTTP round trip.
+      const version = this.roomVersion;
+      const isCurrent = () => version === this.roomVersion && !this.state.reconnecting &&
+        payload.PlaylistItemId === this.state.currentPlaylistItemId;
+      const send = async () => {
+        if (!isCurrent()) return;
+        try {
+          if (buffering) await this.jellyfin.syncPlayBuffering(payload);
+          else await this.jellyfin.syncPlayReady(payload);
+        } catch {
+          if (isCurrent()) this.retryRecovery();
+        }
+      };
+      const report = this.bufferReport ? this.bufferReport.then(send) : send();
+      this.bufferReport = report;
+      void report.finally(() => {
+        if (this.bufferReport === report) this.bufferReport = null;
+      });
     });
 
     this.mpv.on('sub-track-changed', () => {
@@ -415,13 +439,24 @@ export class SyncPlayManager extends EventEmitter {
     void this.leaveGroup('Left room — player closed').catch(() => {});
   }
 
-  async syncClock(): Promise<void> {
+  syncClock(): Promise<void> {
+    if (this.clockSync) return this.clockSync;
+    const sync = this.sampleClock().finally(() => {
+      if (this.clockSync === sync) this.clockSync = null;
+    });
+    this.clockSync = sync;
+    return sync;
+  }
+
+  private async sampleClock(): Promise<void> {
+    const version = this.roomVersion;
     if (!this.jellyfin.getAccessToken()) return;
     const samples: TimeSyncSample[] = [];
     for (let i = 0; i < 5; i++) {
       try {
         const t0 = Date.now();
         const res = await this.jellyfin.getUtcTime();
+        if (version !== this.roomVersion) return;
         const t3 = Date.now();
         const t1 = Date.parse(res.RequestReceptionTime);
         const t2 = Date.parse(res.ResponseTransmissionTime);
@@ -437,7 +472,7 @@ export class SyncPlayManager extends EventEmitter {
         break;
       }
     }
-    if (samples.length === 0) return;
+    if (samples.length === 0 || version !== this.roomVersion) return;
 
     const agg = this.engine.updateTimeSync(samples);
     this.state.serverTimeOffsetMs = agg.offsetMs;
@@ -505,6 +540,8 @@ export class SyncPlayManager extends EventEmitter {
 
   private cancelRecovery(): void {
     this.roomVersion++;
+    this.clockSync = null;
+    this.bufferReport = null;
     if (this.reconnectRecoveryTimer) clearTimeout(this.reconnectRecoveryTimer);
     this.reconnectRecoveryTimer = null;
     this.recoveringReconnect = false;
@@ -515,6 +552,7 @@ export class SyncPlayManager extends EventEmitter {
     if (!this.engine.shouldAutoRejoin() || !this.state.groupId) return;
     const wasReconnecting = this.state.reconnecting;
     this.forceJoin ||= forceJoin;
+    this.clearScheduledCommand();
     this.state.reconnecting = true;
     this.state.correctionMode = 'none';
     this.state.lastEventMessage = 'Reconnecting to room…';
@@ -602,12 +640,10 @@ export class SyncPlayManager extends EventEmitter {
       forceJoin: this.forceJoin,
     });
     try {
-      await this.syncClock().catch(() => {});
-      if (!isCurrent()) return;
-
       const [listed, sessions] = await Promise.all([
         this.jellyfin.syncPlayList(),
         this.jellyfin.getSessions().catch(() => []),
+        this.syncClock().catch(() => {}),
       ]);
       if (!isCurrent()) return;
 
@@ -695,11 +731,13 @@ export class SyncPlayManager extends EventEmitter {
     groupState: SyncPlayState['groupState'],
     version: number,
   ): Promise<void> {
+    const commandVersion = this.commandVersion;
     const p = this.mpv.getState();
     const playlistItemId =
       this.state.currentPlaylistItemId || this.engine.getTimeline().playlistItemId;
     const isCurrent = () =>
       this.roomVersion === version &&
+      this.commandVersion === commandVersion &&
       this.engine.shouldAutoRejoin() &&
       this.mpv.isRunning();
 
@@ -713,6 +751,7 @@ export class SyncPlayManager extends EventEmitter {
       if (Math.abs(decision.driftSec) > 0.35) {
         this.lastHardSeekMs = Date.now();
         await this.mpv.setSpeed(1.0).catch(() => {});
+        if (!isCurrent()) return;
         await this.mpv.seek(decision.targetPositionSec, true).catch(() => {});
       }
       if (!isCurrent()) return;
@@ -732,16 +771,14 @@ export class SyncPlayManager extends EventEmitter {
       isPlaying: groupState === 'Playing' && !updatedP.paused,
       playlistItemId,
     });
-    await this.jellyfin
-      .syncPlayReady(
-        this.engine.buildReadyPayload({
-          positionSec: updatedP.positionSec,
-          isPlaying: groupState === 'Playing' && !updatedP.paused,
-          playlistItemId,
-          localNowMs: Date.now(),
-        }),
-      )
-      .catch(() => {});
+    await this.jellyfin.syncPlayReady(
+      this.engine.buildReadyPayload({
+        positionSec: updatedP.positionSec,
+        isPlaying: groupState === 'Playing' && !updatedP.paused,
+        playlistItemId,
+        localNowMs: Date.now(),
+      }),
+    );
   }
 
   async playSolo(itemId: string, allowStreamFallback = false): Promise<void> {
@@ -992,6 +1029,8 @@ export class SyncPlayManager extends EventEmitter {
     this.smoothRejoinUntilMs = 0;
     this.recoveryAttempt = 0;
     this.lastDriftAction = 'none';
+    this.lastHardSeekMs = 0;
+    this.queueVersion++;
     this.localSeekGuardUntilMs = 0;
     if (prevGroupId) {
       this.telemetry?.log('syncplay', 'syncplay.room_reset', {
@@ -1059,6 +1098,8 @@ export class SyncPlayManager extends EventEmitter {
   }
 
   private async handleGroupUpdate(evt: JellyfinGroupUpdateEvent): Promise<void> {
+    if (this.state.groupId && evt.GroupId && evt.GroupId !== this.state.groupId) return;
+    if (!this.state.inGroup && evt.Type !== 'GroupJoined') return;
     this.logIncomingGroupUpdate(evt);
     if (evt.Type === 'GroupJoined') {
       if (this.engine.isIntentionalLeave()) return;
@@ -1105,7 +1146,7 @@ export class SyncPlayManager extends EventEmitter {
         // Freeze the timeline while waiting/paused so drift checks cannot extrapolate from a
         // stale pre-buffer anchor, and cancel any pending future Unpause timer on Waiting.
         this.engine.suspendTimeline();
-        if (upd.State === 'Waiting') {
+        if (this.pendingCommand === 'Unpause' || upd.State === 'Idle') {
           this.clearScheduledCommand();
         }
         this.state.driftSec = 0;
@@ -1153,6 +1194,7 @@ export class SyncPlayManager extends EventEmitter {
       const current = queue.Playlist?.[queue.PlayingItemIndex];
       if (!current) return;
 
+      this.clearScheduledCommand();
       this.state.currentItemId = current.ItemId;
       this.state.currentPlaylistItemId = current.PlaylistItemId;
       this.engine.setTimelineFromQueue({
@@ -1213,12 +1255,36 @@ export class SyncPlayManager extends EventEmitter {
     playlistItemId: string,
     isPlaying: boolean,
   ): Promise<void> {
-    if (this.loadingQueueItem) return;
+    // A newer playlist can arrive while mpv is opening. Serialize opens and skip obsolete loads.
+    const version = ++this.queueVersion;
+    const room = this.roomVersion;
+    const isCurrent = () => version === this.queueVersion && room === this.roomVersion &&
+      this.state.inGroup && this.state.currentPlaylistItemId === playlistItemId;
     this.loadingQueueItem = true;
+    const load = (this.queueLoad ?? Promise.resolve()).then(async () => {
+      if (isCurrent()) await this.prepareQueueItem(itemId, playlistItemId, isPlaying, isCurrent);
+    });
+    this.queueLoad = load;
+    try {
+      await load;
+    } finally {
+      if (this.queueLoad === load) {
+        this.queueLoad = null;
+        this.loadingQueueItem = false;
+      }
+    }
+  }
 
+  private async prepareQueueItem(
+    itemId: string,
+    playlistItemId: string,
+    isPlaying: boolean,
+    isCurrent: () => boolean,
+  ): Promise<void> {
     try {
       const local = this.downloads.findCompletedByItemId(itemId);
       const item = await this.jellyfin.getItem(itemId, { mediaSourceId: local?.mediaSourceId });
+      if (!isCurrent()) return;
       this.state.currentItemTitle =
         item.type === 'Episode' && item.seriesName
           ? `${item.seriesName} — ${item.name}`
@@ -1227,6 +1293,7 @@ export class SyncPlayManager extends EventEmitter {
 
       if (!local && !this.allowedStreamItemIds.has(itemId)) {
         const mbps = await this.jellyfin.measureThroughputMbps(item.id);
+        if (!isCurrent()) return;
         const advice = evaluatePlaybackRecommendation({ ...item, measuredMbps: mbps });
         const settings = this.storage.getSettings();
         if (advice.recommendation === 'stream' && settings.autoStreamOnFastConnection) {
@@ -1288,6 +1355,7 @@ export class SyncPlayManager extends EventEmitter {
         });
       }
 
+      if (!isCurrent()) return;
       const mpvState = this.mpv.getState();
       if (!mpvState.running || mpvState.itemId !== itemId) {
         const initialSec = getLiveTargetSec();
@@ -1299,43 +1367,31 @@ export class SyncPlayManager extends EventEmitter {
           startSec: initialSec,
           startPaused: true,
         });
+        if (!isCurrent()) return;
         await this.mpv.waitUntilReady(15_000);
-        // Re-estimate live group position after mpv finishes loading, seek smoothly BEFORE Ready
-        const liveSec = getLiveTargetSec();
-        if (Math.abs(this.mpv.getState().positionSec - liveSec) > 0.35) {
-          this.lastHardSeekMs = Date.now();
-          await this.mpv.seek(liveSec, true);
-        }
-        if (isPlaying) {
-          await this.mpv.setPause(false, true);
-        }
-        if (typeof this.mpv.waitForDecode === 'function') {
-          await this.mpv.waitForDecode(1500).catch(() => {});
-        }
-      } else {
-        const liveSec = getLiveTargetSec();
-        if (isPlaying) {
-          // Keep playing smoothly without pausing: seek to live server position BEFORE Ready
-          if (Math.abs(mpvState.positionSec - liveSec) > 0.35) {
-            this.lastHardSeekMs = Date.now();
-            await this.mpv.seek(liveSec, true);
-          }
-          if (this.mpv.getState().paused) {
-            await this.mpv.setPause(false, true);
-          }
-          if (typeof this.mpv.waitForDecode === 'function') {
-            await this.mpv.waitForDecode(1500).catch(() => {});
-          }
-        } else {
-          if (!mpvState.paused) {
-            await this.mpv.setPause(true, true);
-          }
-          if (Math.abs(mpvState.positionSec - liveSec) > 0.35) {
-            this.lastHardSeekMs = Date.now();
-            await this.mpv.seek(liveSec, true);
-          }
-        }
       }
+
+      // Commands may have changed the timeline while metadata or mpv was loading.
+      if (!isCurrent()) return;
+      const shouldPlay = () => this.engine.getTimeline().isPlaying && this.commandTimer === null;
+      if (!shouldPlay() && !this.mpv.getState().paused) {
+        await this.mpv.setPause(true, true);
+      }
+      if (!isCurrent()) return;
+      const liveSec = getLiveTargetSec();
+      if (Math.abs(this.mpv.getState().positionSec - liveSec) > 0.35) {
+        this.lastHardSeekMs = Date.now();
+        await this.mpv.seek(liveSec, true);
+      }
+      if (!isCurrent()) return;
+      if (shouldPlay() && this.mpv.getState().paused) {
+        await this.mpv.setPause(false, true);
+      }
+      if (typeof this.mpv.waitForDecode === 'function') {
+        await this.mpv.waitForDecode(1500).catch(() => {});
+      }
+      if (!isCurrent() || !this.mpv.isRunning()) return;
+      isPlaying = shouldPlay();
 
       // Signal Ready ONLY AFTER local player is positioned at the live group timestamp
       const finalPosSec = this.mpv.isRunning() ? this.mpv.getState().positionSec : getLiveTargetSec();
@@ -1352,7 +1408,10 @@ export class SyncPlayManager extends EventEmitter {
         playlistItemId,
         local: Boolean(local),
       });
-      await this.jellyfin.syncPlayReady(readyPayload).catch(() => this.retryRecovery());
+      await this.jellyfin.syncPlayReady(readyPayload).catch(() => {
+        if (isCurrent()) this.retryRecovery();
+      });
+      if (!isCurrent()) return;
       this.joiningPlaying = false;
       if (isSilentRejoin) {
         this.smoothRejoinUntilMs = Date.now() + 8_000;
@@ -1361,18 +1420,24 @@ export class SyncPlayManager extends EventEmitter {
         local ? 'Watch Together · Playing local copy' : 'Watch Together · Streaming',
       );
     } catch (err) {
+      if (!isCurrent()) return;
       this.state.lastEventMessage =
         err instanceof Error ? `Playback error: ${err.message}` : String(err);
       this.emitState();
-    } finally {
-      this.loadingQueueItem = false;
+
     }
   }
 
   private handleSyncCommand(cmd: SyncPlayServerCommand): void {
+    if (!this.state.inGroup || cmd.GroupId !== this.state.groupId) return;
+    if (cmd.PlaylistItemId && this.state.currentPlaylistItemId &&
+        cmd.PlaylistItemId !== this.state.currentPlaylistItemId) return;
     this.localSeekGuardUntilMs = 0;
     const plan = this.engine.applyCommand(cmd, Date.now());
     this.clearScheduledCommand();
+    const version = this.commandVersion;
+    const isCurrent = () => this.commandVersion === version;
+    this.pendingCommand = cmd.Command;
 
     const pNow = this.mpv.getState();
     this.telemetry?.log('syncplay', 'syncplay.command_in', {
@@ -1391,10 +1456,16 @@ export class SyncPlayManager extends EventEmitter {
 
     const execute = async () => {
       this.commandTimer = null;
+      if (!isCurrent()) return;
+      if (plan.command === 'Stop') this.queueVersion++;
       if (!this.mpv.isRunning()) return;
+      if (this.loadingQueueItem && plan.command !== 'Stop' &&
+          this.state.currentItemId !== this.mpv.getState().itemId) return;
 
       if (plan.command === 'Unpause') {
         if (plan.targetPositionSec !== null) {
+          // Timers can fire late when the machine wakes or the event loop was busy.
+          plan.targetPositionSec += Math.max(0, Date.now() - plan.executeAtLocalMs) / 1000;
           const pCur = this.mpv.getState();
           const overshootSec = pCur.positionSec - plan.targetPositionSec;
           // On HTTP streams, a tiny backward seek right after buffering risks flushing a
@@ -1403,21 +1474,27 @@ export class SyncPlayManager extends EventEmitter {
             pCur.sourceMode === 'stream' && overshootSec > 0 && overshootSec <= 1.0;
           if (Math.abs(overshootSec) > 0.35 && !absorbViaSpeed) {
             await this.mpv.seek(plan.targetPositionSec, true).catch(() => {});
+            if (!isCurrent()) return;
           }
         }
         await this.mpv.setSpeed(1.0).catch(() => {});
+        if (!isCurrent()) return;
         await this.mpv.setPause(false, true).catch(() => {});
+        if (!isCurrent()) return;
         this.state.groupState = 'Playing';
         this.state.lastEventMessage = 'Playing in sync';
         this.emitState();
         void this.mpv.showOsd('Watch Together · Playing', 1500);
       } else if (plan.command === 'Pause') {
         await this.mpv.setPause(true, true).catch(() => {});
+        if (!isCurrent()) return;
         await this.mpv.setSpeed(1.0).catch(() => {});
+        if (!isCurrent()) return;
         if (plan.targetPositionSec !== null) {
           const cur = this.mpv.getState().positionSec;
           if (Math.abs(cur - plan.targetPositionSec) > 0.35) {
             await this.mpv.seek(plan.targetPositionSec, true).catch(() => {});
+            if (!isCurrent()) return;
           }
         }
         this.state.groupState = 'Paused';
@@ -1433,8 +1510,10 @@ export class SyncPlayManager extends EventEmitter {
           const cur = this.mpv.getState().positionSec;
           if (Math.abs(cur - plan.targetPositionSec) > 0.35) {
             await this.mpv.seek(plan.targetPositionSec, true).catch(() => {});
+            if (!isCurrent()) return;
           }
           await this.mpv.setSpeed(1.0).catch(() => {});
+          if (!isCurrent()) return;
           const timeline = this.engine.getTimeline();
           if (this.state.currentPlaylistItemId) {
             this.telemetry?.log('syncplay', 'syncplay.out_ready', {
@@ -1452,7 +1531,10 @@ export class SyncPlayManager extends EventEmitter {
                   localNowMs: Date.now(),
                 }),
               )
-              .catch(() => {});
+              .catch(() => {
+                if (isCurrent()) this.retryRecovery();
+              });
+            if (!isCurrent()) return;
           }
           void this.mpv.showOsd('Watch Together · Synced seek', 1200);
         }
@@ -1460,6 +1542,7 @@ export class SyncPlayManager extends EventEmitter {
         this.mpvTransitionDepth++;
         await this.mpv.stop().catch(() => {});
         this.mpvTransitionDepth--;
+        if (!isCurrent()) return;
         this.state.groupState = 'Idle';
         this.state.driftSec = 0;
         this.state.correctionMode = 'none';
@@ -1467,8 +1550,14 @@ export class SyncPlayManager extends EventEmitter {
       }
     };
 
+    const run = () => {
+      void execute().finally(() => {
+        if (isCurrent()) this.pendingCommand = null;
+      });
+    };
+
     if (plan.delayMs <= 15) {
-      void execute();
+      run();
     } else {
       // If a future-scheduled Unpause arrives while mpv is already playing (e.g. right after
       // paused-for-cache clears), hold playback paused until `When` so mpv doesn't run past
@@ -1477,16 +1566,16 @@ export class SyncPlayManager extends EventEmitter {
         void this.mpv.setPause(true, true).catch(() => {});
         void this.mpv.setSpeed(1.0).catch(() => {});
       }
-      this.commandTimer = setTimeout(() => {
-        void execute();
-      }, plan.delayMs);
+      this.commandTimer = setTimeout(run, plan.delayMs);
     }
   }
 
   private async runDriftCheck(): Promise<void> {
     if (!this.state.inGroup || this.state.reconnecting || !this.mpv.isRunning()) return;
     const nowMs = Date.now();
+    const version = this.commandVersion;
     if (
+      this.loadingQueueItem || this.pendingCommand ||
       nowMs < this.localSeekGuardUntilMs ||
       (typeof this.mpv.hasPendingLocalSeek === 'function' && this.mpv.hasPendingLocalSeek())
     ) {
@@ -1534,10 +1623,14 @@ export class SyncPlayManager extends EventEmitter {
         this.lastHardSeekMs = now;
         seekPerformed = true;
         await this.mpv.setSpeed(1.0).catch(() => {});
+        const current = this.mpv.getState();
+        if (version !== this.commandVersion || current.paused || current.buffering ||
+            Date.now() < this.localSeekGuardUntilMs || this.state.groupState !== 'Playing') return;
         await this.mpv.seek(decision.targetPositionSec, true).catch(() => {});
       }
     }
 
+    if (version !== this.commandVersion) return;
     if (
       seekPerformed ||
       actionChanged ||
@@ -1559,6 +1652,18 @@ export class SyncPlayManager extends EventEmitter {
   }
 
   async handleGeneralCommand(cmd: JellyfinGeneralCommand): Promise<void> {
+    const audio = parseStreamIndex(cmd, 'SetAudioStreamIndex');
+    if (audio.matched) {
+      const p = this.mpv.getState();
+      const item = this.activeMediaItem;
+      if (!item || !p.running || item.id !== p.itemId || audio.index < 0) return;
+      const matches = p.tracks.filter((track) =>
+        mapMpvAudioToJellyfinIndex(track, item.streams, p.tracks) === audio.index);
+      if (matches.length === 1 && matches[0].id !== p.activeAudioId) {
+        await this.mpv.setAudioTrack(matches[0].id).catch(() => {});
+      }
+      return;
+    }
     const parsed = parseSetSubtitleStreamIndexCommand(cmd);
     if (!parsed.matched) return;
     await this.handleRemoteSubtitleIndex(parsed.index, {
@@ -1700,6 +1805,7 @@ export class SyncPlayManager extends EventEmitter {
   ): Promise<void> {
     if (!this.mpv.isRunning()) return;
     const seq = ++this.subRequestSeq;
+    this.pendingRemoteSubIndex = null;
 
     if (trackId === 'no') {
       this.pendingCycleSubTarget = null;
@@ -2146,6 +2252,8 @@ export class SyncPlayManager extends EventEmitter {
   private async reportProgressTick(): Promise<void> {
     if (!this.activeMediaItem || !this.activePlaySessionId || !this.mpv.isRunning()) return;
     const p = this.mpv.getState();
+    const sessionId = this.activePlaySessionId;
+    const version = ++this.progressVersion;
     const positionTicks = secondsToTicks(p.positionSec);
     const runtimeTicks =
       this.activeMediaItem.runtimeTicks ||
@@ -2168,6 +2276,8 @@ export class SyncPlayManager extends EventEmitter {
       }
     }
 
+    // A delayed report must never overwrite a newer resume point or another episode.
+    if (sessionId !== this.activePlaySessionId || version !== this.progressVersion) return;
     this.downloads.updateLocalProgress(this.activeMediaItem.id, {
       positionTicks,
       runtimeTicks,
@@ -2252,6 +2362,8 @@ export class SyncPlayManager extends EventEmitter {
   }
 
   private clearScheduledCommand(): void {
+    this.commandVersion++;
+    this.pendingCommand = null;
     if (this.commandTimer) {
       clearTimeout(this.commandTimer);
       this.commandTimer = null;

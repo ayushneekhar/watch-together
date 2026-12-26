@@ -250,3 +250,15 @@ describe('SyncPlayEngine stateful timeline', () => {
     expect(engine.checkDrift(599.5, t0 + 2000, true).action).toBe('speed');
   });
 });
+
+it('holds future anchors and freezes the current position when Pause omits ticks', () => {
+  const engine = new SyncPlayEngine();
+  const cmd = {
+    GroupId: 'g', PlaylistItemId: 'a', When: new Date(5000).toISOString(),
+    EmittedAt: new Date(4000).toISOString(),
+  };
+  engine.applyCommand({ ...cmd, Command: 'Unpause', PositionTicks: secondsToTicks(20) }, 4000);
+  expect(engine.estimateServerPositionTicks(4000)).toBe(secondsToTicks(20));
+  engine.applyCommand({ ...cmd, Command: 'Pause', When: new Date(9000).toISOString() }, 9000);
+  expect(engine.estimateServerPositionTicks(15000)).toBe(secondsToTicks(24));
+});

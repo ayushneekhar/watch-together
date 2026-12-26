@@ -113,7 +113,7 @@ function parseVersionArg(raw: unknown): string | undefined {
  * `Version` arguments flag that the subtitle at an unchanged index was modified.
  */
 export function parseSetSubtitleStreamIndexCommand(data: unknown): ParsedSubtitleStreamCommand {
-  const base = parseSubtitleIndexOnly(data);
+  const base = parseStreamIndex(data, 'SetSubtitleStreamIndex');
   if (!base.matched || base.index < 0) return base;
   const record = data as Record<string, unknown>;
   const rawArgs = record.Arguments ?? record.arguments;
@@ -126,13 +126,14 @@ export function parseSetSubtitleStreamIndexCommand(data: unknown): ParsedSubtitl
   return result;
 }
 
-function parseSubtitleIndexOnly(
+export function parseStreamIndex(
   data: unknown,
+  command: 'SetSubtitleStreamIndex' | 'SetAudioStreamIndex',
 ): { matched: false } | { matched: true; index: number } {
   if (!data || typeof data !== 'object') return { matched: false };
   const record = data as Record<string, unknown>;
   const rawName = record.Name ?? record.name;
-  if (typeof rawName !== 'string' || rawName.trim().toLowerCase() !== 'setsubtitlestreamindex') {
+  if (typeof rawName !== 'string' || rawName.trim().toLowerCase() !== command.toLowerCase()) {
     return { matched: false };
   }
 
@@ -177,7 +178,7 @@ export interface PlaybackReportPayload {
 
 export const JELLYFIN_SESSION_CAPABILITIES = {
   PlayableMediaTypes: ['Video'],
-  SupportedCommands: ['PlayState', 'Play', 'SetSubtitleStreamIndex'],
+  SupportedCommands: ['PlayState', 'Play', 'SetSubtitleStreamIndex', 'SetAudioStreamIndex'],
   SupportsMediaControl: true,
   SupportsRemoteControl: true,
   SupportsPersistentIdentifier: true,
@@ -279,6 +280,7 @@ export class JellyfinClient extends EventEmitter {
     accessToken?: string;
     userId?: string;
   }): void {
+    this.cachedSpeedTest = null;
     this.serverUrl = opts.serverUrl.replace(/\/+$/, '');
     this.deviceId = opts.deviceId;
     this.accessToken = opts.accessToken || '';
@@ -380,6 +382,7 @@ export class JellyfinClient extends EventEmitter {
     }
 
     if (opts.expectVoid || res.status === 204) {
+      await res.body?.cancel().catch(() => {});
       return undefined as T;
     }
     const text = await res.text();
@@ -592,11 +595,25 @@ export class JellyfinClient extends EventEmitter {
         },
         signal: AbortSignal.timeout(5000),
       });
-      if (!res.ok && res.status !== 206) return null;
-      const buf = await res.arrayBuffer();
+      if (!res.ok || !res.body) {
+        await res.body?.cancel().catch(() => {});
+        return null;
+      }
+      // A proxy can ignore Range and return the full movie. Never buffer the response.
+      const reader = res.body.getReader();
+      let bytes = 0;
+      try {
+        while (bytes < 1_048_576) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          bytes += value.byteLength;
+        }
+      } finally {
+        void reader.cancel().catch(() => {});
+      }
       const dtSec = Math.max(0.005, (performance.now() - t0) / 1000);
-      if (buf.byteLength < 64 * 1024) return null;
-      const mbps = (buf.byteLength * 8) / (dtSec * 1_000_000);
+      if (bytes < 64 * 1024) return null;
+      const mbps = (bytes * 8) / (dtSec * 1_000_000);
       this.cachedSpeedTest = { mbps, measuredAt: Date.now() };
       return mbps;
     } catch {
@@ -859,6 +876,7 @@ export class JellyfinClient extends EventEmitter {
     });
     this.ws = ws;
 
+    let openedAt: number | undefined;
     let missedPongs = 0;
     let pingSentAtMs = 0;
     let firstUnansweredPingMs = 0;
@@ -938,7 +956,7 @@ export class JellyfinClient extends EventEmitter {
       const isReconnect = this.wasConnectedOnce;
       const handshakeMs = Math.round(performance.now() - connectStartMs);
       this.wasConnectedOnce = true;
-      this.reconnectAttempt = 0;
+      openedAt = performance.now();
       this.wsConnected = true;
       this.telemetry?.log('ws', 'ws.open', {
         isReconnect,
@@ -985,6 +1003,10 @@ export class JellyfinClient extends EventEmitter {
         this.emit('ws-state', false, false);
       }
       const reason = reasonBuf ? reasonBuf.toString('utf-8').slice(0, 120) : '';
+      // A connection that repeatedly drops just after the handshake must keep backing off.
+      if (openedAt !== undefined && performance.now() - openedAt >= this.wsHeartbeatIntervalMs * 2) {
+        this.reconnectAttempt = 0;
+      }
       const nextRetryMs = this.shouldReconnect ? reconnectDelayMs(this.reconnectAttempt) : undefined;
       this.telemetry?.log('ws', 'ws.close', {
         code,

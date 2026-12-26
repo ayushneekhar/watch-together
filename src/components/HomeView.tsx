@@ -429,7 +429,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
       ) : null}
 
       {loadingSeerrDetail && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75">
+        <div role="dialog" aria-modal="true" aria-label="Loading details" className="fixed inset-0 z-50 flex items-center justify-center bg-black/75">
           <div className="flex items-center gap-2 rounded-lg border border-[#242424] bg-[#141414] px-4 py-3 text-xs text-[#F5F5F5]">
             <Loader2 className="h-4 w-4 animate-spin text-[#3DDC97]" />
             Loading request details…

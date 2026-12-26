@@ -254,7 +254,7 @@ describe('Telemetry-driven SyncPlay & WS resilience fixes', () => {
     let mode: 'recover-on-second' | 'dead' = 'recover-on-second';
     let pingCount = 0;
 
-    const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    const wss = new WebSocketServer({ port: 0, host: '127.0.0.1', autoPong: false });
     await new Promise<void>((resolve) => wss.once('listening', () => resolve()));
     const addr = wss.address();
     if (!addr || typeof addr === 'string') throw new Error('Invalid WSS address');
@@ -268,27 +268,13 @@ describe('Telemetry-driven SyncPlay & WS resilience fixes', () => {
         }),
     );
 
-    // Prevent automatic ws library pong by overriding pong frame handling: wait — `ws` server
-    // auto-replies to pings! To simulate a blackholed ping/pong cleanly, pause the socket stream
-    // on the server side so ping frames sit unread in the kernel buffer until resumed!
+    // Drop exactly one ping, then use real server traffic to prove liveness.
     wss.on('connection', (ws) => {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const rawSocket = (ws as any)._socket as import('node:net').Socket;
-      if (mode === 'recover-on-second') {
-        // Blackhole for 95ms (> 1 heartbeat of 60ms, < 2 heartbeats of 120ms), then resume
-        rawSocket.pause();
-        setTimeout(() => {
-          rawSocket.resume();
-          if (ws.readyState === ws.OPEN) {
-            ws.send(JSON.stringify({ MessageType: 'KeepAlive' }));
-          }
-        }, 90);
-      } else {
-        // Completely blackhole socket so 2 consecutive pings time out
-        rawSocket.pause();
-      }
       ws.on('ping', () => {
         pingCount++;
+        if (mode === 'recover-on-second' && pingCount >= 2) {
+          ws.send(JSON.stringify({ MessageType: 'KeepAlive' }));
+        }
       });
     });
 
@@ -305,12 +291,10 @@ describe('Telemetry-driven SyncPlay & WS resilience fixes', () => {
     jf.on('ws-state', (connected: boolean) => wsStates.push(connected));
 
     jf.connectWebSocket();
-    await new Promise((r) => setTimeout(r, 170));
-
-    // Survived 1 missed ping (90ms stall > 60ms heartbeat)!
+    // Seeing a third ping proves the client processed the second ping's reply.
+    await vi.waitFor(() => expect(pingCount).toBeGreaterThanOrEqual(3), { timeout: 3000 });
     expect(jf.wsConnected).toBe(true);
     expect(wsStates).toEqual([true]);
-    expect(pingCount).toBeGreaterThanOrEqual(1);
 
     jf.disconnectWebSocket();
 
@@ -344,4 +328,31 @@ describe('Telemetry-driven SyncPlay & WS resilience fixes', () => {
     expect(timeoutEv).toBeDefined();
     expect(timeoutEv?.data?.missedPongs).toBe(2);
   });
+});
+
+it('debounces repeated mpv seek events and clears load listeners on timeout', async () => {
+  vi.useFakeTimers();
+  try {
+    const mpv = new MpvController();
+    const ipc = mpv as unknown as { handleIpcData: (data: string) => void; state: PlayerState; proc: object };
+    ipc.proc = { killed: false };
+    ipc.state.running = true;
+    const seek = vi.fn();
+    mpv.on('user-seek', seek);
+    for (const pos of [20, 30, 40]) {
+      ipc.state.positionSec = pos;
+      ipc.handleIpcData('{"event":"seek"}\n');
+      await vi.advanceTimersByTimeAsync(60);
+    }
+    await vi.advanceTimersByTimeAsync(120);
+    expect(seek).toHaveBeenCalledTimes(1);
+    expect(seek).toHaveBeenCalledWith(40);
+    const failure = expect(mpv.waitUntilReady(10)).rejects.toThrow('Timed out');
+    await vi.advanceTimersByTimeAsync(10);
+    await failure;
+    expect(mpv.listenerCount('exit')).toBe(0);
+    expect(mpv.listenerCount('ready')).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
 });

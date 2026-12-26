@@ -28,6 +28,19 @@ export const MissingDownloadModal: React.FC<MissingDownloadModalProps> = ({
   const { options, quality, setQuality } = useDownloadQuality(item, defaultQuality);
   const [busy, setBusy] = useState(false);
 
+  const [error, setError] = useState<string | null>(null);
+  const run = async (action: () => Promise<void>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await action();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not complete this action. Please try again.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const recommendStream = advice?.recommendation === 'stream';
 
   const title =
@@ -36,7 +49,7 @@ export const MissingDownloadModal: React.FC<MissingDownloadModalProps> = ({
       : item.name;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-6">
+    <div role="dialog" aria-modal="true" aria-label="Choose how to watch" className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-6">
       <div className="w-full max-w-md rounded-xl border border-[#262626] bg-[#141414] p-6">
         <div className="flex items-start justify-between gap-3">
           <div>
@@ -45,7 +58,9 @@ export const MissingDownloadModal: React.FC<MissingDownloadModalProps> = ({
           </div>
           <button
             type="button"
-            onClick={() => void onDismiss()}
+            disabled={busy}
+            aria-label="Dismiss"
+            onClick={() => void run(onDismiss)}
             className="rounded-lg p-1 text-[#888888] hover:text-[#F5F5F5]"
           >
             <X className="h-4 w-4" />
@@ -104,20 +119,14 @@ export const MissingDownloadModal: React.FC<MissingDownloadModalProps> = ({
           })}
         </div>
 
-        <div className="mt-5 flex flex-col gap-2">
+        {error && <p role="alert" className="mt-4 break-words text-xs text-[#FFACA3]">{error}</p>}
+        <div className="mt-5 flex flex-col gap-2" aria-busy={busy}>
           {recommendStream ? (
             <>
               <button
                 type="button"
                 disabled={busy}
-                onClick={async () => {
-                  setBusy(true);
-                  try {
-                    await onStreamFallback(item.id);
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
+                onClick={() => void run(() => onStreamFallback(item.id))}
                 className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#3DDC97] px-4 py-2.5 text-xs font-semibold text-black hover:bg-[#2EC584] disabled:opacity-50"
               >
                 <Radio className="h-4 w-4" />
@@ -127,14 +136,7 @@ export const MissingDownloadModal: React.FC<MissingDownloadModalProps> = ({
               <button
                 type="button"
                 disabled={busy}
-                onClick={async () => {
-                  setBusy(true);
-                  try {
-                    await onLinkExisting(item.id);
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
+                onClick={() => void run(() => onLinkExisting(item.id))}
                 className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#333333] bg-black px-4 py-2.5 text-xs font-medium text-[#CCCCCC] hover:border-[#3DDC97] hover:text-[#F5F5F5] disabled:opacity-50"
               >
                 <Link2 className="h-4 w-4 text-[#3DDC97]" />
@@ -144,15 +146,10 @@ export const MissingDownloadModal: React.FC<MissingDownloadModalProps> = ({
               <button
                 type="button"
                 disabled={busy}
-                onClick={async () => {
-                  setBusy(true);
-                  try {
-                    await onDownloadFirst(item.id, quality);
-                    await onDismiss();
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
+                onClick={() => void run(async () => {
+                  await onDownloadFirst(item.id, quality);
+                  await onDismiss();
+                })}
                 className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#2A2A2A] bg-black px-4 py-2.5 text-xs font-medium text-[#9A9A9A] hover:border-[#3DDC97] hover:text-[#F5F5F5] disabled:opacity-50"
               >
                 <Download className="h-4 w-4" />
@@ -164,15 +161,10 @@ export const MissingDownloadModal: React.FC<MissingDownloadModalProps> = ({
               <button
                 type="button"
                 disabled={busy}
-                onClick={async () => {
-                  setBusy(true);
-                  try {
-                    await onDownloadFirst(item.id, quality);
-                    await onDismiss();
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
+                onClick={() => void run(async () => {
+                  await onDownloadFirst(item.id, quality);
+                  await onDismiss();
+                })}
                 className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#3DDC97] px-4 py-2.5 text-xs font-semibold text-black hover:bg-[#2EC584] disabled:opacity-50"
               >
                 <Download className="h-4 w-4" />
@@ -182,14 +174,7 @@ export const MissingDownloadModal: React.FC<MissingDownloadModalProps> = ({
               <button
                 type="button"
                 disabled={busy}
-                onClick={async () => {
-                  setBusy(true);
-                  try {
-                    await onLinkExisting(item.id);
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
+                onClick={() => void run(() => onLinkExisting(item.id))}
                 className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#3DDC97]/60 bg-[#0D261B] px-4 py-2.5 text-xs font-medium text-[#3DDC97] hover:bg-[#133526] disabled:opacity-50"
               >
                 <Link2 className="h-4 w-4" />
@@ -199,14 +184,7 @@ export const MissingDownloadModal: React.FC<MissingDownloadModalProps> = ({
               <button
                 type="button"
                 disabled={busy}
-                onClick={async () => {
-                  setBusy(true);
-                  try {
-                    await onStreamFallback(item.id);
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
+                onClick={() => void run(() => onStreamFallback(item.id))}
                 className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#333333] bg-black px-4 py-2.5 text-xs font-medium text-[#CCCCCC] hover:border-[#3DDC97] hover:text-[#F5F5F5] disabled:opacity-50"
               >
                 <Radio className="h-4 w-4" />

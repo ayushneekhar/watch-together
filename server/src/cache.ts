@@ -39,6 +39,7 @@ export interface CacheDriveInfo {
 export class TranscodeLruCache {
   private entries = new Map<string, CacheEntry>();
   private indexPath: string;
+  private lastSaveMs = 0;
   public readonly cacheDir: string;
   public readonly maxBytes: number;
 
@@ -85,6 +86,7 @@ export class TranscodeLruCache {
     const tmp = `${this.indexPath}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(Array.from(this.entries.values()), null, 2));
     fs.renameSync(tmp, this.indexPath);
+    this.lastSaveMs = Date.now();
   }
 
   getByKey(key: string): CacheEntry | undefined {
@@ -96,7 +98,8 @@ export class TranscodeLruCache {
       return undefined;
     }
     entry.lastAccessedAt = Date.now();
-    this.save();
+    // Keep exact LRU order in memory without rewriting the index on every range request.
+    if (entry.lastAccessedAt - this.lastSaveMs >= 30_000) this.save();
     return entry;
   }
 

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { parseClientRangeHeader } from '../../shared/download-utils';
 import {
   MAX_TELEMETRY_BATCH_EVENTS,
@@ -182,6 +183,7 @@ export function createTranscoderServer(opts?: {
         return;
       }
       const user = await auth.validateToken(token);
+      if (res.destroyed) return;
       if (!user) {
         sendJson(res, 401, { error: 'Invalid Jellyfin token' });
         return;
@@ -276,7 +278,7 @@ export function createTranscoderServer(opts?: {
         }
 
         const range = parseClientRangeHeader(req.headers.range, file.sizeBytes);
-        const safeDispositionName = file.fileName.replace(/["\\\r\n]/g, '_');
+        const safeDispositionName = file.fileName.replace(/[^ -~]|["\\]/g, '_');
         const etag = `"${jobId}-${file.sizeBytes}"`;
 
         if (!range.valid) {
@@ -311,14 +313,9 @@ export function createTranscoderServer(opts?: {
           start: range.start,
           end: range.end,
         });
-        stream.on('error', () => {
-          if (!res.headersSent) res.writeHead(500);
-          res.end();
-        });
-        req.on('close', () => {
-          stream.destroy();
-        });
-        stream.pipe(res);
+        // The request can be complete long before the response. Pipeline owns the
+        // file descriptor until the response finishes, errors or disconnects.
+        await pipeline(stream, res);
         return;
       }
 
@@ -343,6 +340,11 @@ export function createTranscoderServer(opts?: {
 
       sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
+      if (res.destroyed) return;
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
       if (err instanceof HttpBodyError) {
         sendJson(res, err.statusCode, { error: err.message });
         return;

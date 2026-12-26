@@ -28,6 +28,7 @@ const AUTH_TTL_MS = 60_000;
 
 export class JellyfinAuthValidator {
   private cache = new Map<string, CachedAuth>();
+  private pending = new Map<string, Promise<AuthenticatedUser | null>>();
   private jellyfinUrl: string;
 
   constructor(jellyfinUrl: string) {
@@ -64,6 +65,15 @@ export class JellyfinAuthValidator {
       return cached.user;
     }
 
+    const existing = this.pending.get(hash);
+    if (existing) return existing;
+    this.cache.delete(hash);
+    const request = this.fetchUser(token, hash).finally(() => this.pending.delete(hash));
+    this.pending.set(hash, request);
+    return request;
+  }
+
+  private async fetchUser(token: string, hash: string): Promise<AuthenticatedUser | null> {
     try {
       const res = await fetch(`${this.jellyfinUrl}/Users/Me`, {
         headers: {
@@ -72,7 +82,7 @@ export class JellyfinAuthValidator {
         signal: AbortSignal.timeout(8000),
       });
       if (!res.ok) {
-        this.cache.delete(hash);
+        void res.body?.cancel().catch(() => {});
         return null;
       }
       const data = (await res.json()) as {
@@ -86,6 +96,9 @@ export class JellyfinAuthValidator {
         username: data.Name,
         canDownload: data.Policy?.EnableContentDownloading !== false,
       };
+      for (const [key, entry] of this.cache) {
+        if (entry.expiresAt <= Date.now()) this.cache.delete(key);
+      }
       this.cache.set(hash, { user, expiresAt: Date.now() + AUTH_TTL_MS });
       return user;
     } catch {
@@ -107,7 +120,10 @@ export class JellyfinAuthValidator {
         signal: AbortSignal.timeout(10000),
       },
     );
-    if (!res.ok) return null;
+    if (!res.ok) {
+      void res.body?.cancel().catch(() => {});
+      return null;
+    }
     const item = (await res.json()) as {
       Id?: string;
       Name?: string;

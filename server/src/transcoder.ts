@@ -105,6 +105,7 @@ interface InternalJob extends TranscodeJobInfo {
   outputPath: string;
   tempPath: string;
   proc?: ChildProcess;
+  probe?: AbortController;
   upload?: DriveUploadHandle;
   cancelled?: boolean;
 }
@@ -253,7 +254,7 @@ export class TranscoderManager {
 
   getCompletedFile(jobId: string): { filePath: string; fileName: string; sizeBytes: number } | null {
     const cached = this.cache.getByJobId(jobId);
-    if (cached && fs.existsSync(cached.filePath)) {
+    if (cached) {
       return {
         filePath: cached.filePath,
         fileName: cached.fileName,
@@ -305,7 +306,7 @@ export class TranscoderManager {
       throw new Error(`Source file not found on server: ${item.path}`);
     }
 
-    const jobId = crypto.createHash('sha1').update(`${key}:${Date.now()}`).digest('hex').slice(0, 16);
+    const jobId = crypto.randomBytes(8).toString('hex');
     const baseName = this.buildFileName(item, profile);
     const outputPath = path.join(this.cache.cacheDir, `${jobId}.mkv`);
     const tempPath = `${outputPath}.tmp`;
@@ -341,8 +342,13 @@ export class TranscoderManager {
     const job = this.jobs.get(jobId);
     if (job) {
       job.cancelled = true;
-      if (job.proc && !job.proc.killed) {
-        job.proc.kill('SIGTERM');
+      job.probe?.abort();
+      const proc = job.proc;
+      if (proc && !proc.killed) {
+        proc.kill('SIGTERM');
+        const forceStop = setTimeout(() => proc.kill('SIGKILL'), 5000);
+        forceStop.unref();
+        proc.once('close', () => clearTimeout(forceStop));
       }
       job.upload?.cancel();
       job.status = 'cancelled';
@@ -356,19 +362,21 @@ export class TranscoderManager {
       this.jobs.delete(jobId);
       this.keyToJobId.delete(job.key);
       const removed = this.cache.removeByJobId(jobId);
-      this.deleteDriveCopies(removed ? [removed] : []);
+      this.forgetEntries(removed ? [removed] : []);
       return true;
     }
     const removed = this.cache.removeByJobId(jobId);
     if (!removed) return false;
-    this.deleteDriveCopies([removed]);
+    this.forgetEntries([removed]);
     return true;
   }
 
-  private deleteDriveCopies(entries: CacheEntry[]): void {
-    if (!this.drive) return;
+  private forgetEntries(entries: CacheEntry[]): void {
     for (const entry of entries) {
-      if (entry.driveRemotePath) void this.drive.deleteRemote(entry.driveRemotePath);
+      this.jobs.delete(entry.jobId);
+      if (this.keyToJobId.get(entry.key) === entry.jobId) this.keyToJobId.delete(entry.key);
+      this.driveFailedAt.delete(entry.key);
+      if (entry.driveRemotePath) void this.drive?.deleteRemote(entry.driveRemotePath);
     }
   }
 
@@ -482,14 +490,37 @@ export class TranscoderManager {
       const job = this.jobs.get(nextId);
       if (!job || job.cancelled) continue;
       this.activeCount++;
-      void this.runJob(job).finally(() => {
+      void this.runJob(job).catch((err: unknown) => {
+        if (job.cancelled) return;
+        job.status = 'error';
+        job.error = err instanceof Error ? err.message : String(err);
+        job.updatedAt = Date.now();
+      }).finally(() => {
+        // FFmpeg may still have created a partial file after the cancellation request.
+        if (job.cancelled || job.status === 'error') {
+          try {
+            fs.rmSync(job.tempPath, { force: true });
+          } catch {
+            // Startup cleanup retries leftover temp files.
+          }
+        }
+        this.pruneFailedJobs();
         this.activeCount = Math.max(0, this.activeCount - 1);
         this.pumpQueue();
       });
     }
   }
 
-  private async probeFile(filePath: string): Promise<ProbeOutput> {
+  private pruneFailedJobs(): void {
+    const failures = [...this.jobs.values()].filter((job) => job.status === 'error');
+    for (const job of failures.slice(0, -100)) {
+      this.jobs.delete(job.id);
+      this.keyToJobId.delete(job.key);
+    }
+  }
+
+  private async probeFile(job: InternalJob): Promise<ProbeOutput> {
+    job.probe = new AbortController();
     try {
       const { stdout } = await execFileAsync(
         this.ffprobePath,
@@ -500,13 +531,15 @@ export class TranscoderManager {
           'stream=index,codec_type,codec_name,pix_fmt,avg_frame_rate:format=duration',
           '-of',
           'json',
-          filePath,
+          job.sourcePath,
         ],
-        { timeout: 15_000 },
+        { timeout: 15_000, signal: job.probe.signal },
       );
       return JSON.parse(stdout) as ProbeOutput;
     } catch {
       return {};
+    } finally {
+      job.probe = undefined;
     }
   }
 
@@ -703,7 +736,7 @@ export class TranscoderManager {
     job.status = 'encoding';
     job.updatedAt = Date.now();
 
-    const probe = await this.probeFile(job.sourcePath);
+    const probe = await this.probeFile(job);
     const probedDuration = probe.format?.duration ? Number(probe.format.duration) : 0;
     if (probedDuration > 0 && Number.isFinite(probedDuration)) {
       job.durationSeconds = probedDuration;
@@ -729,8 +762,9 @@ export class TranscoderManager {
       if (job.cancelled) return;
 
       if (result.ok) {
+        const st = fs.statSync(job.tempPath);
+        if (st.size === 0) throw new Error('FFmpeg produced an empty file');
         fs.renameSync(job.tempPath, job.outputPath);
-        const st = fs.statSync(job.outputPath);
         job.sizeBytes = st.size;
         job.progress = 1;
         job.etaSeconds = 0;
@@ -757,7 +791,7 @@ export class TranscoderManager {
           },
           protectedKeys,
         );
-        this.deleteDriveCopies(evicted);
+        this.forgetEntries(evicted);
 
         if (this.drive) {
           // Stage 2 runs outside the encoder slot (see runUpload)
@@ -821,7 +855,7 @@ export class TranscoderManager {
       proc.stdout.on('data', (chunk: Buffer) => {
         stdoutLineBuf += chunk.toString('utf-8');
         const lines = stdoutLineBuf.split(/\r?\n/);
-        stdoutLineBuf = lines.pop() || '';
+        stdoutLineBuf = (lines.pop() || '').slice(-4096);
 
         for (const line of lines) {
           const eq = line.indexOf('=');

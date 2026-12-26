@@ -134,7 +134,7 @@ export function computeExpectedPositionSec(
   }
   const nowServerMs = localToServerMs(localNowMs, serverTimeOffsetMs);
   const elapsedSec = (nowServerMs - timeline.anchorWhenServerMs) / 1000;
-  return Math.max(0, baseSec + elapsedSec);
+  return Math.max(0, baseSec + Math.max(0, elapsedSec));
 }
 
 /**
@@ -321,10 +321,11 @@ export class SyncPlayEngine {
    * Freeze the active timeline while the group is Waiting/Paused/Idle so drift
    * checks cannot extrapolate against a stale pre-buffer or pre-seek anchor.
    */
-  suspendTimeline(): void {
+  suspendTimeline(localNowMs = Date.now()): void {
     if (!this.timeline.isPlaying) return;
     this.timeline = {
       ...this.timeline,
+      anchorPositionTicks: this.estimateServerPositionTicks(localNowMs),
       isPlaying: false,
     };
   }
@@ -352,7 +353,7 @@ export class SyncPlayEngine {
     const posTicks =
       typeof cmd.PositionTicks === 'number'
         ? cmd.PositionTicks
-        : this.timeline.anchorPositionTicks;
+        : this.estimateServerPositionTicks(serverToLocalMs(whenServerMs, this.serverTimeOffsetMs));
 
     if (cmd.Command === 'Unpause') {
       this.timeline = {

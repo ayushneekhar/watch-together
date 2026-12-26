@@ -226,6 +226,120 @@ describe('SyncPlay buffering, Waiting state, scheduled Unpause, and echo-seek fi
     return internal;
   }
 
+  it('ignores obsolete rooms and prevents a delayed Unpause from overriding a newer Pause', async () => {
+    const harness = createStreamHarness();
+    const { jf, mpv, manager } = harness;
+    await joinPlayingRoom(harness);
+    let finishSeek!: () => void;
+    mpv.seek.mockImplementationOnce(() => new Promise<void>((resolve) => { finishSeek = resolve; }));
+    const command = {
+      GroupId: 'room-1', PlaylistItemId: 'pl-1', Command: 'Unpause',
+      When: new Date().toISOString(), PositionTicks: secondsToTicks(200),
+    };
+    jf.emit('syncplay-command', { ...command, GroupId: 'old-room' });
+    jf.emit('syncplay-command', { ...command, PlaylistItemId: 'old-item' });
+    expect(mpv.seek).not.toHaveBeenCalled();
+    jf.emit('syncplay-command', command);
+    jf.emit('syncplay-command', { ...command, Command: 'Pause', PositionTicks: secondsToTicks(100) });
+    await vi.waitFor(() => expect(manager.getState().groupState).toBe('Paused'));
+    finishSeek();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(mpv.setPause).not.toHaveBeenCalledWith(false, true);
+    expect(manager.getState().groupState).toBe('Paused');
+    await manager.leaveGroup();
+    jf.emit('syncplay-command', command);
+    expect(mpv.seek).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps Ready behind a slow Buffering request and drops stale acknowledgements after leave', async () => {
+    const harness = createStreamHarness();
+    const { jf, mpv, manager } = harness;
+    await joinPlayingRoom(harness);
+    let finish!: () => void;
+    jf.syncPlayBuffering.mockImplementation(() => new Promise<void>((resolve) => { finish = resolve; }));
+    mpv.emit('buffering', true);
+    mpv.emit('buffering', false);
+    expect(jf.syncPlayReady).not.toHaveBeenCalled();
+    finish();
+    await vi.waitFor(() => expect(jf.syncPlayReady).toHaveBeenCalledTimes(1));
+    mpv.emit('buffering', true);
+    mpv.emit('buffering', false);
+    await manager.leaveGroup();
+    finish();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(jf.syncPlayReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens only the latest queue item and respects a pause during metadata lookup', async () => {
+    const harness = createStreamHarness('local');
+    const { jf, mpv, downloads } = harness;
+    await joinPlayingRoom(harness);
+    downloads.findCompletedByItemId.mockReturnValue({ filePath: '/tmp/local.mkv', quality: 'original' });
+    let resolveFirst!: (item: MediaItem) => void;
+    jf.getItem.mockImplementationOnce(() => new Promise<MediaItem>((resolve) => { resolveFirst = resolve; }))
+      .mockResolvedValue({ id: 'new', type: 'Movie', name: 'New' });
+    const queue = (id: string) => jf.emit('syncplay-group-update', {
+      Type: 'PlayQueue', GroupId: 'room-1',
+      Data: { PlayingItemIndex: 0, IsPlaying: true, Playlist: [{ ItemId: id, PlaylistItemId: id }] },
+    });
+    queue('old');
+    await vi.waitFor(() => expect(jf.getItem).toHaveBeenCalledTimes(1));
+    queue('new');
+    jf.emit('syncplay-command', {
+      GroupId: 'room-1', PlaylistItemId: 'new', Command: 'Pause',
+      When: new Date().toISOString(), PositionTicks: secondsToTicks(60),
+    });
+    resolveFirst({ id: 'old', name: 'Old', type: 'Movie' });
+    await vi.waitFor(() => expect(jf.syncPlayReady).toHaveBeenCalledTimes(1));
+    expect(mpv.open).toHaveBeenCalledTimes(1);
+    expect(mpv.open).toHaveBeenCalledWith(expect.objectContaining({ itemId: 'new', startSec: 60 }));
+    expect(jf.syncPlayReady).toHaveBeenCalledWith(expect.objectContaining({
+      PlaylistItemId: 'new', IsPlaying: false, PositionTicks: secondsToTicks(60),
+    }));
+    expect(mpv.setPause).not.toHaveBeenCalledWith(false, true);
+  });
+
+  it('coalesces simultaneous clock measurements', async () => {
+    const { manager, jf } = createStreamHarness();
+    await Promise.all([manager.syncClock(), manager.syncClock(), manager.syncClock()]);
+    expect(jf.getUtcTime).toHaveBeenCalledTimes(5);
+  });
+
+  it('maps Jellyfin audio indices to mpv track IDs without selecting missing tracks', async () => {
+    const { manager, jf, mpv } = createStreamHarness();
+    jf.getItem.mockResolvedValue({
+      id: 'ep-1', name: 'Movie', type: 'Movie',
+      streams: [{ type: 'Audio', index: 2 }, { type: 'Audio', index: 5 }],
+    });
+    await manager.playSolo('ep-1', true);
+    mpv.tracks = [
+      { type: 'audio', id: 1, selected: true },
+      { type: 'audio', id: 2, selected: false },
+    ];
+    mpv.setAudioTrack = vi.fn().mockResolvedValue(undefined);
+    for (const Index of ['2', '5', '9', 'invalid']) {
+      await manager.handleGeneralCommand({ Name: 'SetAudioStreamIndex', Arguments: { Index } });
+    }
+    expect(mpv.setAudioTrack).toHaveBeenCalledTimes(1);
+    expect(mpv.setAudioTrack).toHaveBeenCalledWith(2);
+  });
+
+  it('does not let a late progress report overwrite the final stop position', async () => {
+    const { manager, jf, mpv, downloads } = createStreamHarness();
+    jf.getItem.mockResolvedValue({ id: 'ep-1', name: 'Movie', type: 'Movie' });
+    await manager.playSolo('ep-1', true);
+    let finish!: () => void;
+    jf.reportPlaybackProgress.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+    mpv.emit('user-pause', true);
+    mpv.emit('exit', { itemId: 'ep-1', positionSec: 120, durationSec: 3600 });
+    await vi.waitFor(() => expect(downloads.updateLocalProgress).toHaveBeenCalledTimes(1));
+    finish();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(downloads.updateLocalProgress).toHaveBeenCalledTimes(1);
+    expect(downloads.updateLocalProgress).toHaveBeenCalledWith('ep-1',
+      expect.objectContaining({ positionTicks: secondsToTicks(120) }));
+  });
+
   it('does not drift-seek against stale Playing timeline during/right after Waiting (Buffer)', async () => {
     vi.useFakeTimers();
     try {

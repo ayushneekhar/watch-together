@@ -20,7 +20,6 @@ import type {
   AuthSession,
   DownloadEntry,
   MediaItem,
-  PlayerState,
   QualityProfile,
   SyncPlayState,
   TailscaleStatus,
@@ -40,24 +39,6 @@ import { useRoomChat } from './voice/useRoomChat';
 import { useVoiceChat } from './voice/useVoiceChat';
 
 type NavTab = 'home' | 'discover' | 'downloads' | 'settings';
-
-const EMPTY_PLAYER: PlayerState = {
-  running: false,
-  itemId: null,
-  itemTitle: null,
-  sourceMode: null,
-  filePath: null,
-  paused: true,
-  positionSec: 0,
-  durationSec: 0,
-  speed: 1,
-  buffering: false,
-  tracks: [],
-  activeAudioId: null,
-  activeSubId: null,
-  mpvAvailable: false,
-  mpvPath: null,
-};
 
 const EMPTY_SYNCPLAY: SyncPlayState = {
   connected: false,
@@ -86,7 +67,6 @@ export const App: React.FC = () => {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [tab, setTab] = useState<NavTab>('home');
   const [downloads, setDownloads] = useState<DownloadEntry[]>([]);
-  const [player, setPlayer] = useState<PlayerState>(EMPTY_PLAYER);
   const [syncPlay, setSyncPlay] = useState<SyncPlayState>(EMPTY_SYNCPLAY);
   const [updateState, setUpdateState] = useState<UpdateState>({ status: 'idle' });
   const [selectedItem, setSelectedItem] = useState<MediaItem | null>(null);
@@ -168,11 +148,10 @@ export const App: React.FC = () => {
     let active = true;
     const init = async () => {
       try {
-        const [cfg, sess, dls, pState, spState, uState, tsStatus] = await Promise.all([
+        const [cfg, sess, dls, spState, uState, tsStatus] = await Promise.all([
           window.watchTogether.settings.get(),
           window.watchTogether.auth.getSession(),
           window.watchTogether.downloads.list(),
-          window.watchTogether.player.getState(),
           window.watchTogether.syncPlay.getState(),
           window.watchTogether.updates.getState(),
           window.watchTogether.tailscale.getStatus().catch(() => null),
@@ -181,7 +160,6 @@ export const App: React.FC = () => {
         setSettings(cfg);
         setSession(sess);
         setDownloads(dls);
-        setPlayer(pState);
         setSyncPlay(spState);
         setUpdateState(uState);
         if (tsStatus) {
@@ -194,7 +172,9 @@ export const App: React.FC = () => {
         if (active) setBooting(false);
       }
     };
-    void init();
+    void init().catch(() => {
+      if (active) showToast('Could not load the app. Please reopen Watch Together.');
+    });
 
     const unsubSession = window.watchTogether.auth.onSessionChanged((nextSession) => {
       setSession((prev) => {
@@ -205,7 +185,6 @@ export const App: React.FC = () => {
       });
     });
     const unsubDl = window.watchTogether.downloads.onUpdated(setDownloads);
-    const unsubPlayer = window.watchTogether.player.onStateChanged(setPlayer);
     const unsubPlaybackStopped = window.watchTogether.player.onPlaybackStopped((evt) => {
       // Refresh HomeView resume cards & Details modal immediately after reportPlaybackStopped completes
       setLibraryRefreshKey((k) => k + 1);
@@ -289,7 +268,6 @@ export const App: React.FC = () => {
       window.removeEventListener('offline', handleOffline);
       unsubSession();
       unsubDl();
-      unsubPlayer();
       unsubPlaybackStopped();
       unsubSync();
       unsubUpdate();
@@ -880,7 +858,7 @@ export const App: React.FC = () => {
                 onClick={() =>
                   void window.watchTogether.syncPlay.joinGroup({
                     groupId: openRoomToJoin.groupId,
-                  })
+                  }).catch(() => showToast('Could not join the room. Please try again.'))
                 }
                 className="shrink-0 rounded-lg bg-[#3DDC97] px-3 py-1 text-xs font-semibold text-black hover:bg-[#2EC584]"
               >
@@ -964,7 +942,6 @@ export const App: React.FC = () => {
 
       {/* Bottom Now Playing / SyncPlay Dock */}
       <SyncPlayBar
-        player={player}
         syncPlay={syncPlay}
         downloads={downloads}
         currentUsername={session.username}
@@ -994,11 +971,11 @@ export const App: React.FC = () => {
           }}
           onPlaySolo={async (itemId, allowStreamFallback) => {
             lastDetailContextRef.current = { detailItem: selectedItem, playedItemId: itemId };
-            await handlePlaySolo(itemId, allowStreamFallback);
+            await window.watchTogether.player.playSolo({ itemId, allowStreamFallback });
           }}
           onWatchTogether={async (itemId) => {
             lastDetailContextRef.current = { detailItem: selectedItem, playedItemId: itemId };
-            await handleWatchTogether(itemId);
+            await window.watchTogether.syncPlay.watchTogether({ itemId });
           }}
         />
       )}
@@ -1030,7 +1007,7 @@ export const App: React.FC = () => {
 
       {/* Subtle Toast */}
       {toast && (
-        <div className="fixed bottom-20 right-6 z-50 rounded-lg border border-[#3DDC97]/50 bg-[#141414] px-4 py-2.5 text-xs font-medium text-[#F5F5F5]">
+        <div role="status" className="fixed bottom-28 right-6 z-50 max-w-md break-words xl:bottom-20 rounded-lg border border-[#3DDC97]/50 bg-[#141414] px-4 py-2.5 text-xs font-medium text-[#F5F5F5]">
           {toast}
         </div>
       )}

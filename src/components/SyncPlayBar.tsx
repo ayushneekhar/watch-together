@@ -16,6 +16,7 @@ import {
   Subtitles,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import { formatDuration } from '../../shared/format';
 import { formatMpvHudShortcutLegend } from '../../shared/mpv-hud';
@@ -68,7 +69,28 @@ function getInitial(name?: string | null): string {
   return display ? display.charAt(0).toUpperCase() : '?';
 }
 
-export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
+// Keep frequent mpv position updates local to the dock. A late initial snapshot
+// must not replace an event received while the IPC request was pending.
+export const SyncPlayBar: React.FC<Omit<SyncPlayBarProps, 'player'>> = (props) => {
+  const [player, setPlayer] = useState<PlayerState | null>(null);
+  useEffect(() => {
+    let acceptSnapshot = true;
+    const unsubscribe = window.watchTogether.player.onStateChanged((next) => {
+      acceptSnapshot = false;
+      setPlayer(next);
+    });
+    void window.watchTogether.player.getState().then((next) => {
+      if (acceptSnapshot) setPlayer(next);
+    }).catch(() => {});
+    return () => {
+      acceptSnapshot = false;
+      unsubscribe();
+    };
+  }, []);
+  return player ? <PlayerDock {...props} player={player} /> : null;
+};
+
+const PlayerDock: React.FC<SyncPlayBarProps> = ({
   player,
   syncPlay,
   downloads,
@@ -79,6 +101,53 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
 }) => {
   const [openPopover, setOpenPopover] = useState<OpenPopover>(null);
   const actionsRef = useRef<HTMLDivElement | null>(null);
+
+  const [error, setError] = useState<string | null>(null);
+  const [preview, setPreview] = useState<number | null>(null);
+  const dragging = useRef(false);
+  const canControl = player.running && !syncPlay.reconnecting;
+  const canSeek = canControl && player.durationSec > 0;
+  const position = preview ?? player.positionSec;
+
+  useEffect(() => {
+    setError(null);
+    setPreview(null);
+    dragging.current = false;
+    setOpenPopover(null);
+  }, [player.itemId, syncPlay.groupId]);
+
+  useEffect(() => {
+    if (syncPlay.lastEventMessage?.startsWith('Playback error:')) {
+      setError(syncPlay.lastEventMessage);
+    }
+  }, [syncPlay.lastEventMessage]);
+
+  const runControl = (request: Promise<unknown>, action: string) => {
+    setError(null);
+    void request.catch(() => setError(`Could not ${action}. Please try again.`));
+  };
+
+  useEffect(() => {
+    if (!canControl || openPopover) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.metaKey ||
+          event.ctrlKey || event.shiftKey || dragging.current) return;
+      if (event.target instanceof HTMLElement &&
+          (event.target.isContentEditable || event.target.closest('input,textarea,select,button,a,[role="slider"]'))) return;
+      if (document.querySelector('[aria-modal="true"]:not([hidden] *)')) return;
+      if (event.code === 'Space' || event.code === 'KeyK') {
+        event.preventDefault();
+        if (!event.repeat) runControl(window.watchTogether.player.togglePause(), 'toggle playback');
+      } else if (canSeek && (event.code === 'ArrowLeft' || event.code === 'ArrowRight')) {
+        event.preventDefault();
+        if (event.repeat) return;
+        const seconds = player.positionSec + (event.code === 'ArrowLeft' ? -10 : 10);
+        runControl(window.watchTogether.player.seek(Math.max(0, Math.min(player.durationSec, seconds))), 'seek');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [canControl, canSeek, openPopover, player.positionSec, player.durationSec]);
 
   const isInVoice = voice.state.status === 'connected';
   const isConnectingVoice = voice.state.status === 'connecting';
@@ -193,18 +262,27 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
     setOpenPopover((current) => (current === target ? null : target));
   };
 
-  const handleSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const val = Number(e.target.value);
-    if (Number.isFinite(val)) {
-      void window.watchTogether.player.seek(val);
+  const finishSeek = () => {
+    if (dragging.current && preview !== null && canSeek) {
+      runControl(window.watchTogether.player.seek(preview), 'seek');
     }
+    dragging.current = false;
+    setPreview(null);
   };
 
   return (
-    <div className="border-t border-[#262626] bg-[#141414] px-5 py-2.5 lg:flex lg:h-16 lg:items-center lg:py-0">
-      <div className="flex w-full flex-wrap items-center gap-x-4 gap-y-2.5 lg:flex-nowrap lg:gap-6">
+    <div className="relative shrink-0 border-t border-[#262626] bg-[#141414] px-5 py-2.5 xl:flex xl:h-16 xl:items-center xl:py-0">
+      {error && (
+        <div role="alert" className="absolute bottom-full left-5 right-5 z-40 mb-2 flex items-center justify-between gap-3 rounded-lg border border-[#672F2A] bg-[#271513] px-3 py-2 text-xs text-[#FFACA3]">
+          <span className="break-words">{error}</span>
+          <button type="button" aria-label="Dismiss playback error" onClick={() => setError(null)}>
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+      <div className="flex w-full flex-wrap items-center gap-x-4 gap-y-2.5 xl:flex-nowrap xl:gap-6">
         {/* Left: Title + subtle local-copy check + SyncPlay meta */}
-        <div className="order-1 min-w-0 flex-1 lg:w-64 lg:flex-none">
+        <div className="order-1 min-w-0 flex-1 xl:w-64 xl:flex-none">
           <div className="flex items-center gap-1.5">
             <span className="truncate text-[13px] font-medium text-[#F5F5F5]">{title}</span>
             {hasLocalCopy ? (
@@ -224,7 +302,12 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
             ) : null}
           </div>
 
-          {syncPlay.inGroup ? (
+          {player.buffering && !syncPlay.reconnecting ? (
+            <div role="status" className="mt-0.5 flex items-center gap-1.5 text-[11.5px] text-[#A8A8A8]">
+              <Loader2 className="h-3 w-3 animate-spin text-[#3DDC97]" />
+              {player.durationSec > 0 ? 'Buffering…' : 'Loading media…'}
+            </div>
+          ) : syncPlay.inGroup ? (
             <div className="mt-0.5 flex items-center gap-1.5 truncate text-[11.5px] text-[#A8A8A8]">
               <span className="truncate">{roomPresenceLabel}</span>
               {syncPlay.reconnecting ? (
@@ -257,13 +340,14 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
         </div>
 
         {/* Center: Play/Pause (only mint-filled element) + Scrubber */}
-        <div className="order-3 flex w-full basis-full items-center gap-3 lg:order-2 lg:w-auto lg:basis-auto lg:flex-1">
+        <div className="order-3 flex min-w-0 w-full basis-full items-center gap-3 xl:order-2 xl:w-auto xl:basis-auto xl:flex-1">
           <button
             type="button"
-            disabled={!player.running}
-            onClick={() => void window.watchTogether.player.togglePause()}
+            disabled={!canControl}
+            aria-keyshortcuts="Space K"
+            onClick={() => runControl(window.watchTogether.player.togglePause(), 'toggle playback')}
             className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#3DDC97] text-black transition-colors hover:bg-[#2EC584] disabled:opacity-40"
-            title={player.paused ? 'Play' : 'Pause'}
+            title={player.paused ? 'Play (Space or K)' : 'Pause (Space or K)'}
           >
             {player.paused ? (
               <Play className="h-4 w-4 fill-current" />
@@ -272,19 +356,37 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
             )}
           </button>
 
-          <span className="w-12 text-right text-[11px] tabular-nums text-[#A8A8A8]">
-            {formatDuration(player.positionSec)}
+          <span className="w-14 shrink-0 text-right text-[11px] tabular-nums text-[#A8A8A8]">
+            {formatDuration(position)}
           </span>
           <input
             type="range"
             min={0}
             max={Math.max(1, Math.floor(player.durationSec))}
-            value={Math.floor(player.positionSec)}
-            disabled={!player.running || player.durationSec <= 0}
-            onChange={handleSeek}
-            className="h-1 flex-1 cursor-pointer accent-[#3DDC97]"
+            value={Math.floor(position)}
+            aria-label="Seek"
+            aria-valuetext={formatDuration(position)}
+            title="Seek (← / → skips 10 seconds)"
+            disabled={!canSeek}
+            onPointerDown={(event) => {
+              if (event.button !== 0) return;
+              dragging.current = true;
+              event.currentTarget.setPointerCapture(event.pointerId);
+            }}
+            onPointerUp={finishSeek}
+            onLostPointerCapture={finishSeek}
+            onPointerCancel={() => {
+              dragging.current = false;
+              setPreview(null);
+            }}
+            onChange={(event) => {
+              const seconds = event.currentTarget.valueAsNumber;
+              if (dragging.current) setPreview(seconds);
+              else runControl(window.watchTogether.player.seek(seconds), 'seek');
+            }}
+            className="h-4 min-w-0 flex-1 cursor-pointer accent-[#3DDC97] disabled:cursor-default"
           />
-          <span className="w-12 text-[11px] tabular-nums text-[#707070]">
+          <span className="w-14 shrink-0 text-[11px] tabular-nums text-[#707070]">
             {formatDuration(player.durationSec)}
           </span>
         </div>
@@ -292,7 +394,7 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
         {/* Right: [Audio] [Subs] | [VoiceCluster] | [More ⋯] */}
         <div
           ref={actionsRef}
-          className="order-2 flex shrink-0 items-center gap-1 lg:order-3"
+          className="order-2 flex shrink-0 items-center gap-1 xl:order-3"
         >
           {/* Audio track popover */}
           {audioTracks.length > 0 && (
@@ -323,7 +425,7 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
                         key={t.id}
                         type="button"
                         onClick={() => {
-                          void window.watchTogether.player.setAudioTrack(t.id);
+                          runControl(window.watchTogether.player.setAudioTrack(t.id), 'switch audio tracks');
                           setOpenPopover(null);
                         }}
                         className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-[#262626] ${
@@ -367,7 +469,7 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      void window.watchTogether.player.setSubTrack('no');
+                      runControl(window.watchTogether.player.setSubTrack('no'), 'disable subtitles');
                       setOpenPopover(null);
                     }}
                     className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-[#262626] ${
@@ -386,7 +488,7 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
                         key={t.id}
                         type="button"
                         onClick={() => {
-                          void window.watchTogether.player.setSubTrack(t.id);
+                          runControl(window.watchTogether.player.setSubTrack(t.id), 'switch subtitles');
                           setOpenPopover(null);
                         }}
                         className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-[#262626] ${
@@ -526,7 +628,7 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
                     </button>
 
                     {openPopover === 'voice' && (
-                      <div className="absolute bottom-full right-0 z-40 mb-2 w-80 rounded-xl border border-[#262626] bg-[#1F1F1F] p-4">
+                      <div className="absolute bottom-full right-0 z-40 mb-2 max-h-[65vh] w-80 overflow-y-auto rounded-xl border border-[#262626] bg-[#1F1F1F] p-4">
                         <div className="mb-3 flex items-center justify-between">
                           <span className="text-xs font-semibold text-[#F5F5F5]">
                             Voice settings
@@ -684,7 +786,7 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
                 >
                   <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#3DDC97]" />
                   <Mic className="h-4 w-4 shrink-0 text-[#A8A8A8]" />
-                  <span>{joinVoiceLabel}</span>
+                  <span className="max-w-32 truncate">{joinVoiceLabel}</span>
                 </button>
               ) : (
                 <button
@@ -726,7 +828,7 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
                       onClick={() => {
                         setOpenPopover(null);
                         voice.leaveVoice();
-                        void window.watchTogether.syncPlay.leaveGroup();
+                        runControl(window.watchTogether.syncPlay.leaveGroup(), 'leave the room');
                       }}
                       className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[#F5F5F5] transition-colors hover:bg-[#262626] hover:text-[#F2685A]"
                     >
@@ -740,7 +842,7 @@ export const SyncPlayBar: React.FC<SyncPlayBarProps> = ({
                       type="button"
                       onClick={() => {
                         setOpenPopover(null);
-                        void window.watchTogether.player.stop();
+                        runControl(window.watchTogether.player.stop(), 'stop playback');
                       }}
                       className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[#F5F5F5] transition-colors hover:bg-[#262626] hover:text-[#F2685A]"
                     >
